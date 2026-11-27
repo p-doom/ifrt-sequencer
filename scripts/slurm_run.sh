@@ -14,9 +14,24 @@ case $wpn in
   *) echo "WORKERS_PER_NODE must be 1 or $gpus" >&2; exit 2 ;;
 esac
 head=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
-# Cluster firewalls typically admit only the high port range Slurm-launched JAX coordinators use.
-grpc_port=$((61440 + (SLURM_JOB_ID * 2 + 1024) % 4096))
-worker_port=$((grpc_port + 1))
+# Cluster firewalls typically admit only the high port range Slurm-launched JAX coordinators use, so other jobs on
+# this node listen there too: take the first free pair from a job-dependent start.
+read -r grpc_port worker_port < <(python - "$SLURM_JOB_ID" <<'PY'
+import socket, sys
+def free(port):
+    with socket.socket() as s:
+        try:
+            s.bind(("", port))
+            return True
+        except OSError:
+            return False
+for i in range(2047):
+    port = 61440 + (int(sys.argv[1]) * 2 + 2 * i) % 4094
+    if free(port) and free(port + 1):
+        print(port, port + 1)
+        break
+PY
+)
 num_workers=$((SLURM_JOB_NUM_NODES * wpn))
 cpus_per_node=${SLURM_JOB_CPUS_PER_NODE%%[(,]*}
 # NCCL runs kernels of different communicators on one device in host launch order only with this set (NCCL >= 2.26);
@@ -38,9 +53,16 @@ run_workers() {
 }
 run_workers &
 workers=$!
+IFRT_SEQUENCER_ADDRESS="$head:$grpc_port" "$@" &
+command=$!
 rc=0
-IFRT_SEQUENCER_ADDRESS="$head:$grpc_port" "$@" || rc=$?
+wait -n -p finished "$sequencer" "$command" || rc=$?
+if [ "$finished" = "$sequencer" ]; then
+  echo "slurm_run.sh: the sequencer exited (status $rc); stopping" >&2
+  kill "$command" 2>/dev/null || true
+  rc=1
+fi
 pkill -P "$workers" srun 2>/dev/null || true
-kill "$workers" "$sequencer" 2>/dev/null || true
+kill "$workers" "$sequencer" "$command" 2>/dev/null || true
 wait || true
 exit $rc
