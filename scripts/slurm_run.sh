@@ -19,7 +19,7 @@ num_workers=$((SLURM_JOB_NUM_NODES * wpn))
 python -m ifrt_sequencer.sequencer --grpc-port "$grpc_port" --worker-port "$worker_port" \
   --num-workers "$num_workers" ${IFRT_SEQUENCER_ARGS:-} &
 sequencer=$!
-srun --propagate=NONE --ntasks="$num_workers" --ntasks-per-node="$wpn" --kill-on-bad-exit=1 \
+srun --overlap --propagate=NONE --ntasks="$num_workers" --ntasks-per-node="$wpn" --kill-on-bad-exit=1 \
   --cpus-per-task=$((SLURM_CPUS_ON_NODE / wpn)) \
   bash -c "ulimit -l unlimited; ${local_ids:+export JAX_LOCAL_DEVICE_IDS=$local_ids;} \
            exec python -m ifrt_sequencer.worker --sequencer $head:$worker_port" &
