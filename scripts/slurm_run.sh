@@ -37,7 +37,7 @@ run_workers &
 workers=$!
 rc=0
 IFRT_SEQUENCER_ADDRESS="$head:$grpc_port" "$@" || rc=$?
-kill "$workers" "$sequencer" 2>/dev/null || true
 pkill -P "$workers" srun 2>/dev/null || true
+kill "$workers" "$sequencer" 2>/dev/null || true
 wait || true
 exit $rc
