@@ -25,6 +25,45 @@ After that it is a plain JAX program over `jax.devices()`. To move a pytree betw
 different sharding, use `ifrt_sequencer.reshard.reshard`. JAX's own `device_put` for that case gathers on the
 controller's host.
 
+## Running an omegalax program multi-node
+
+```bash
+#!/bin/bash
+#SBATCH --nodes=2 --gres=gpu:4 --ntasks-per-node=4 --cpus-per-task=8 --mem=400G
+set -euo pipefail
+export IFRT_SEQUENCER_COMPILE_CACHE=/shared/ifrt_compile_cache   # read and written by the sequencer only
+export NCCL_IB_HCA=mlx5 NCCL_DMABUF_ENABLE=0                     # whatever NCCL needs on this cluster
+ulimit -l unlimited
+cd /path/to/ifrt-sequencer
+scripts/slurm_run.sh 1 python /path/to/train.py --my-flags       # 1 = one worker per node
+```
+
+The batch script runs on the first node. `slurm_run.sh` starts the sequencer and the workers there and on every
+other node, runs the command with `IFRT_SEQUENCER_ADDRESS` set, and exits with the command's status. It also
+exits if the sequencer dies. Inside `train.py`:
+
+```python
+import os
+from ifrt_sequencer import checkpoint, client
+from ifrt_sequencer.reshard import reshard
+
+client.connect(os.environ["IFRT_SEQUENCER_ADDRESS"])   # before any other use of JAX
+import jax
+mesh = jax.make_mesh(...)                              # over jax.devices(): every GPU of the job
+```
+
+- Do not call `jax.distributed.initialize()`. `jax.process_count()` is 1 and every device is addressable, so
+  per-process data loading loads the whole global batch on the controller. Batches go to the workers through the
+  proxy's host buffers (about 0.4 GB/s), which suits token batches but not bulk data.
+- Checkpoints: `checkpoint.save(dir, tree)` and `checkpoint.restore(dir, abstract_tree)` read and write orbax's
+  PyTree format on the workers (8B fp32: 5.8 s restore, same as multi-controller orbax). That is the format of
+  the `train_state` item of an omegalax checkpoint step. omegalax's own `CheckpointManager` still works, but it
+  moves every byte through the controller (8B: 69 s).
+- To move weights between meshes, such as trainer FSDP to engine TP replicas, use `reshard(params, shardings)`.
+- Worker layout: with one worker per host, any program whose devices are spread unevenly over the nodes hangs
+  in XLA's NCCL clique setup. Meshes from `jax.make_mesh` over whole nodes are even. With one worker per GPU
+  (`slurm_run.sh 4`), cross-node RL currently runs about 2× slower; the cause is under investigation.
+
 ## Semantics
 
 - **Worker failure.** A worker failure, or a hang caught by the watchdog (`--watchdog-timeout`), surfaces as a
@@ -33,7 +72,8 @@ controller's host.
   before the failure are lost and must be restored.
 - **Compilation.** One participating worker compiles each program. The sequencer keeps the binary in
   `--compile-cache`, and every participant loads that same binary, so all of them run identical code.
-- **Not supported.** Host callbacks, colocated Python, string arrays, `ReshardArrays` (use `reshard`) and
+- **Not supported.** Host callbacks (`jax.debug.print`, `io_callback`), colocated Python, string arrays,
+  `ReshardArrays` (use `reshard`) and
   `RemapArrays` other than relisting one array's shards in another device order fail with `UNIMPLEMENTED`.
 
 ## Test
