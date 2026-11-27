@@ -4,9 +4,11 @@ Usage: python -m ifrt_sequencer.sequencer --grpc-port P --worker-port Q --num-wo
 """
 import argparse
 import asyncio
+import base64
 import functools
 import hashlib
 import itertools
+import json
 import os
 import sys
 import time
@@ -23,6 +25,7 @@ SERDES_MAX = 1
 MINTED_HANDLE_BASE = 1 << 48
 WRITE_HIGH_WATER = 64 << 20
 STATUS_SECONDS = 60.0
+PLUGIN_PREFIX = b"__serialized_plugin_program "
 SINGLE = "xla::ifrt::SingleDeviceSharding"
 HLO = "xla::ifrt::HloSharding"
 EVEN = "xla::ifrt::ConcreteEvenSharding"
@@ -99,11 +102,12 @@ class ArrayMeta:
 
 
 class Executable:
-    def __init__(self, key, program, options, devices):
+    def __init__(self, key, program, options, devices, plugin=None):
         self.key = key
         self.program = program
         self.options = options
         self.devices = devices
+        self.plugin = plugin  # checkpoint request (ifrt_sequencer.checkpoint) run by every worker instead of XLA
 
     def set_meta(self, meta):
         self.meta = meta
@@ -281,6 +285,7 @@ class Session:
         self.host_waiters: dict[int, asyncio.Future] = {}
         self.minted = itertools.count(MINTED_HANDLE_BASE)
         self.layouts = {}
+        self.futures: dict[int, asyncio.Future] = {}
 
     def key(self, handle: int) -> int:
         return (self.id << 64) | handle
@@ -463,8 +468,21 @@ class Session:
             return ipb.CheckValueReadyResponse()
         return finish()
 
+    def future(self, handle, response):
+        fut = self.futures.pop(handle, None)
+        if fut is None:
+            return response
+
+        async def finish():
+            await fut
+            return response
+        return finish()
+
     def check_future(self, req):
-        return ipb.CheckFutureResponse()
+        return self.future(req.future_handle, ipb.CheckFutureResponse())
+
+    def loaded_executable_fetch_execute_result(self, req):
+        return self.future(req.result_status_handle, ipb.LoadedExecutableFetchExecuteResultResponse())
 
     def is_array_deleted(self, req):
         meta = self.arrays.get(req.array_handle)
@@ -506,6 +524,8 @@ class Session:
         return finish()
 
     def compile(self, req):
+        if req.program.type_name == "xla::ifrt::PluginProgram":
+            return self.compile_plugin(req)
         if req.program.type_name != "xla::ifrt::XlaProgram":
             raise unimplemented(f"program type {req.program.type_name}")
         if req.compile_options.type_name != "xla::ifrt::XlaCompileOptions":
@@ -535,6 +555,31 @@ class Session:
                 ready_future_handle=self.mint())
         return finish()
 
+    def compile_plugin(self, req):
+        if not req.program.data.startswith(PLUGIN_PREFIX):
+            raise ProxyError(grpc.StatusCode.INVALID_ARGUMENT, "malformed plugin program")
+        request = json.loads(req.program.data[len(PLUGIN_PREFIX):])
+        if request.get("op") not in ("save", "restore"):
+            raise unimplemented(f"plugin program {request.get('op')!r}")
+        outputs = request.get("outputs", [])
+        shardings = [base64.b64decode(o["sharding"]) for o in outputs]
+        devices = tuple(request["devices"])
+        handle = self.mint()
+        exe = Executable(self.key(handle), req.program.data, b"", devices, plugin=json.dumps(request))
+        exe.set_meta(dict(
+            name=f"ifrt_sequencer_{request['op']}", fingerprint=hashlib.sha256(req.program.data).digest()[:16],
+            out_specs=[(o["kind"], tuple(o["shape"]), s) for o, s in zip(outputs, shardings)],
+            parameter_shardings=None,
+            output_shardings=[xla_sharding_pb2.HloShardingProto.FromString(
+                sharding_pb2.ShardingProto.FromString(s).serialized_sharding.data).xla_op_sharding.SerializeToString()
+                for s in shardings],
+            parameter_layouts=[], output_layouts=[list(range(len(o["shape"]) - 1, -1, -1)) for o in outputs],
+            output_memory_kinds=[["device"] * len(outputs)], donated=[], code_size=0))
+        self.executables[handle] = exe
+        return ipb.CompileResponse(
+            loaded_executable_handle=handle, name=exe.meta["name"], num_devices=len(devices), device_ids=devices,
+            addressable_device_ids=devices, fingerprint_value=exe.meta["fingerprint"], ready_future_handle=self.mint())
+
     def executable(self, handle) -> Executable:
         exe = self.executables.get(handle)
         if exe is None:
@@ -563,7 +608,7 @@ class Session:
         exe = self.executable(req.loaded_executable_handle)
         if req.device_ids and tuple(req.device_ids) != exe.devices:
             raise unimplemented("execute on a device subset")
-        if req.execute_options.fill_status:
+        if req.execute_options.fill_status and exe.plugin is None:
             raise unimplemented("execute fill_status")
         metas = [self.array(h) for h in req.args_handles]
         for i in exe.donated:
@@ -571,8 +616,14 @@ class Session:
         handles = list(req.result_array_handle) or [self.mint() for _ in exe.out_shardings]
         for h, sharding in zip(handles, exe.out_shardings):
             self.put_array(h, sharding)
-        self.seqr.append("exec", (self.key(req.loaded_executable_handle), [self.key(h) for h in req.args_handles],
-                                  [self.key(h) for h in handles]))
+        if exe.plugin is None:
+            self.seqr.append("exec", (self.key(req.loaded_executable_handle),
+                                      [self.key(h) for h in req.args_handles], [self.key(h) for h in handles]))
+        else:  # every worker takes part (orbax synchronizes all processes); the status future completes after all
+            self.futures[req.result_status_handle] = self.seqr.append(
+                "plugin", (exe.plugin, [self.key(h) for h in req.args_handles], [self.key(h) for h in handles],
+                           [s for _, _, s in exe.meta["out_specs"]]),
+                reply_from={w.index for w in self.seqr.workers})
         resp = ipb.LoadedExecutableExecuteResponse()
         if not req.result_array_handle:
             for (kind, shape, _), sharding, h in zip(exe.meta["out_specs"], exe.out_shardings, handles):
@@ -583,9 +634,11 @@ class Session:
         return resp
 
     def loaded_executable_destruct(self, req):
-        if self.executables.pop(req.loaded_executable_handle, None) is None:
+        exe = self.executables.pop(req.loaded_executable_handle, None)
+        if exe is None:
             raise ProxyError(grpc.StatusCode.NOT_FOUND, f"unknown executable {req.loaded_executable_handle}")
-        self.seqr.append("exe_destruct", (self.key(req.loaded_executable_handle),))
+        if exe.plugin is None:
+            self.seqr.append("exe_destruct", (self.key(req.loaded_executable_handle),))
         return ipb.LoadedExecutableDestructResponse()
 
     def handle(self, request):
@@ -628,7 +681,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
             tasks.append(asyncio.create_task(seqr.watchdog()))
             try:
                 await asyncio.gather(*(seqr.compile(exe) for session in self.sessions.values()
-                                       for exe in session.executables.values()))
+                                       for exe in session.executables.values() if exe.plugin is None))
                 self.current.set_result(seqr)
             except ProxyError:
                 pass

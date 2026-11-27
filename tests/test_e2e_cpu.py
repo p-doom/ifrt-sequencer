@@ -85,3 +85,18 @@ def test_many_steps_async(jax):
     for _ in range(500):
         v = f(v)
     np.testing.assert_array_equal(np.asarray(v), np.full((128,), 500, np.float32))
+
+
+def test_checkpoint_on_workers():
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    cluster = CpuCluster(num_workers=2, devices_per_worker=2)
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        p = subprocess.run([sys.executable, os.path.join(here, "checkpoint_client.py"), cluster.address,
+                            tempfile.mkdtemp()], capture_output=True, text=True, timeout=300)
+        assert "RESULT ok" in p.stdout, p.stdout[-2000:] + p.stderr[-4000:]
+    finally:
+        cluster.close()

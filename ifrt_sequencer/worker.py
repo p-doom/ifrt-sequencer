@@ -5,6 +5,7 @@ Usage (one process per host or per GPU, inside a Slurm step): python -m ifrt_seq
 import argparse
 import collections
 import faulthandler
+import json
 import os
 import queue
 import signal
@@ -17,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import jax
 import ml_dtypes
 import numpy as np
+import orbax.checkpoint as ocp
 from jax._src import array as jax_array
 from jax._src import core
 from jax._src import sharding_impls
@@ -83,6 +85,17 @@ def donated_parameters(exe) -> list[int]:
     module = hlo_pb2.HloModuleProto.FromString(exe.hlo_modules()[0].as_serialized_hlo_module_proto())
     return sorted({e.parameter_number for e in module.input_output_alias.entries}
                   | {e.parameter_number for e in module.buffer_donor.entries})
+
+
+def nest(paths, leaves) -> dict:
+    """The nested dicts orbax stores for leaves at these pytree key paths."""
+    tree: dict = {}
+    for path, leaf in zip(paths, leaves, strict=True):
+        node = tree
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = leaf
+    return tree
 
 
 def compile_options(options: bytes) -> xla_client.CompileOptions:
@@ -418,6 +431,26 @@ class Worker:
         with self.pending_cv:
             self.pending.append((seq, token, time.monotonic()))
             self.pending_cv.notify()
+
+    def op_plugin(self, seq, payload, request, arg_keys, out_keys, out_shardings):
+        request = json.loads(request)
+        paths = [tuple(p) for p in request["paths"]]
+        if request["op"] == "save":
+            self.await_transfers()
+            ocp.PyTreeCheckpointer().save(request["path"], args=ocp.args.PyTreeSave(
+                nest(paths, [self.arrays[k] for k in arg_keys])))
+        else:
+            target = nest(paths, [jax.ShapeDtypeStruct(tuple(o["shape"]), KIND_TO_NP[o["kind"]],
+                                                       sharding=self.sharding(s))
+                                  for o, s in zip(request["outputs"], out_shardings, strict=True)])
+            restored = ocp.PyTreeCheckpointer().restore(request["path"], args=ocp.args.PyTreeRestore(
+                target, restore_args=ocp.checkpoint_utils.construct_restore_args(target)))
+            for k, path in zip(out_keys, paths, strict=True):
+                leaf = restored
+                for key in path:
+                    leaf = leaf[key]
+                self.arrays[k] = leaf
+        self.reply(seq, None)
 
     def op_exe_destruct(self, seq, payload, key):
         self.exes.pop(key, None)
