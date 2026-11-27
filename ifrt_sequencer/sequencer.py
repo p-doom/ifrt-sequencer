@@ -415,6 +415,29 @@ class Session:
             self.seqr.barrier = fut
         return ipb.CopyArraysResponse(array_handles=handles)
 
+    def remap_arrays(self, req):
+        # JAX emits RemapArrays only to relist one array's shards in another device order (device_put onto the same
+        # devices in a different mesh order); nothing moves.
+        plan = req.plan
+        if len(req.array_handles) != 1 or len(plan.output_specs) != 1 or len(plan.mappings) != 1:
+            raise unimplemented("RemapArrays other than reordering the shards of one array")
+        meta = self.array(req.array_handles[0])
+        out_sharding = plan.output_specs[0].sharding
+        out_devices = sharding_devices(out_sharding)
+        m = plan.mappings[0]
+        moves = [(f, t) for fs, fe, fst, ts, te, tst in zip(m.from_start, m.from_end, m.from_step, m.to_start,
+                                                             m.to_end, m.to_step, strict=True)
+                 for f, t in zip(range(fs, fe, fst), range(ts, te, tst), strict=True)]
+        if (sorted(t for _, t in moves) != list(range(len(out_devices)))
+                or any(meta.devices[f] != out_devices[t] for f, t in moves)):
+            raise unimplemented("RemapArrays that moves shards between devices")
+        handle = req.result_handles[0] if req.result_handles else self.mint()
+        self.put_array(handle, out_sharding)
+        if req.copy_semantics == types_pb2.ARRAY_COPY_SEMANTICS_DONATE_INPUT:
+            meta.deleted = True
+        self.seqr.append("remap", (self.key(req.array_handles[0]), self.key(handle), out_devices))
+        return ipb.RemapArraysResponse(array_handles=[handle])
+
     def copy_to_host_buffer(self, req):
         meta = self.array(req.array_handle)
         owner = self.seqr.owner[meta.devices[0]]

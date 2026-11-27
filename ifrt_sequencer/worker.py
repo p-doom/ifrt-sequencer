@@ -270,6 +270,23 @@ class Worker:
             shards = [s.data for out in outs for s in out.addressable_shards if s.device in received]
             self.reply_async(seq, lambda: [s.block_until_ready() for s in shards] and None)
 
+    def op_remap(self, seq, payload, key, out_key, out_ids):
+        arr = self.arrays[key]
+        devices = tuple(self.devices[i] for i in out_ids)
+        hlo = arr.sharding._to_xla_hlo_sharding(arr.ndim)
+        if hlo.is_replicated():
+            sharding = sharding_impls.GSPMDSharding.get_replicated(devices, memory_kind=arr.sharding.memory_kind)
+        else:  # the same tiles on the same devices, numbered by their position in the new device list
+            position = {d.id: i for i, d in enumerate(devices)}
+            src = arr.sharding._device_assignment
+            op = hlo.to_proto()
+            op.iota_reshape_dims, op.iota_transpose_perm = [], []
+            op.tile_assignment_devices = [position[src[p].id] for p in hlo.tile_assignment_devices()]
+            sharding = sharding_impls.GSPMDSharding(devices, op, memory_kind=arr.sharding.memory_kind)
+        local = {s.device.id: s.data for s in arr.addressable_shards}
+        self.arrays[out_key] = jax.make_array_from_single_device_arrays(
+            arr.shape, sharding, [local[d.id] for d in devices if d.id in local], dtype=arr.dtype)
+
     def owns(self, device_ids) -> bool:
         return any(self.devices[d].process_index == self.index for d in device_ids)
 

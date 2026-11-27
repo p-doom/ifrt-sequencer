@@ -53,6 +53,19 @@ def test_disjoint_meshes(jax):
     np.testing.assert_array_equal(np.asarray(yb), x * 3)
 
 
+def test_same_devices_other_order(jax):
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    devs, auto = jax.devices(), (jax.sharding.AxisType.Auto,)
+    x = np.arange(32, dtype=np.float32).reshape(8, 4)
+    for spec in (P("x"), P()):
+        a = NamedSharding(Mesh(np.array(devs), ("x",), axis_types=auto), spec)
+        b = NamedSharding(Mesh(np.array(devs[::-1]), ("x",), axis_types=auto), spec)
+        y = jax.device_put(jax.device_put(x, a), b)
+        np.testing.assert_array_equal(np.asarray(y), x)
+        for s in y.addressable_shards:
+            np.testing.assert_array_equal(np.asarray(s.data), x[s.index])
+
+
 def test_donation(jax):
     from jax.sharding import NamedSharding, PartitionSpec as P
     mesh = jax.make_mesh((4,), ("x",), axis_types=(jax.sharding.AxisType.Auto,))
