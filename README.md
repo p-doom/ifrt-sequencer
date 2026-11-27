@@ -1,0 +1,42 @@
+# ifrt-sequencer
+
+Single-controller JAX on Slurm GPU clusters, built from stock parts. One Python process sees every GPU of the
+allocation through jaxlib's IFRT proxy client (`JAX_PLATFORMS=proxy`). The sequencer implements the IFRT proxy
+gRPC protocol. It appends every operation to one sequence-numbered log. Every worker is an ordinary
+multi-controller JAX process (stock jaxlib and CUDA plugin, `jax.distributed`), and every worker replays that
+log in order.
+
+- Programs compile on the workers that own their devices, using XLA's own multi-process GPU machinery.
+- Cross-mesh `device_put` uses PjRt's NCCL point-to-point path.
+- Because every device sees the same op order, collectives from different programs cannot deadlock on ordering.
+  The proof is in `spec/Dispatch.tla`.
+
+## Run
+
+```bash
+python -m ifrt_sequencer.build_protos    # once, generates ifrt_sequencer/_gen from protos/ (XLA 187a5eb5)
+# inside an sbatch allocation, one worker per host:
+IFRT_SEQUENCER_COMPILE_CACHE=/shared/dir scripts/slurm_run.sh 1 python my_program.py
+```
+
+`my_program.py` calls `ifrt_sequencer.client.connect(os.environ["IFRT_SEQUENCER_ADDRESS"])` before using JAX.
+After that it is a plain JAX program over `jax.devices()`. To move a pytree between disjoint meshes with a
+different sharding, use `ifrt_sequencer.reshard.reshard`. JAX's own `device_put` for that case gathers on the
+controller's host.
+
+## Semantics
+
+- **Worker failure.** A worker failure, or a hang caught by the watchdog (`--watchdog-timeout`), surfaces as a
+  `JaxRuntimeError` on the controller. `slurm_run.sh` restarts the workers, and the sequencer recompiles every
+  live executable on them (from `--compile-cache` when possible). Jitted functions keep working; arrays created
+  before the failure are lost and must be restored.
+- **Compile cache.** Executables are cached on a shared directory. The sequencer decides hit or miss once for all
+  participating workers.
+- **Not supported.** Host callbacks, colocated Python, string arrays and `ReshardArrays` (use `reshard`) fail
+  with `UNIMPLEMENTED`.
+
+## Test
+
+```bash
+python -m pytest tests/   # multi-process CPU workers: end-to-end, fail-stop, recovery, randomized soak
+```
