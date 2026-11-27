@@ -12,7 +12,6 @@ import time
 import traceback
 
 import grpc
-import jaxlib.version
 
 from ifrt_sequencer import wire
 from ifrt_sequencer.pb import (gpb, gsvc, ipb, sharding_pb2, sharding_serdes_pb2, types_pb2, xla_compiler_pb2,
@@ -191,7 +190,7 @@ class Sequencer:
         # strand the compiling ones in XLA's cross-process autotuning exchange.
         digest = hashlib.sha256(b"\0".join([exe.program, exe.options, repr(exe.devices).encode(),
                                              self.device_info[0]["kind"].encode(),
-                                             jaxlib.version.__version__.encode()])).hexdigest()
+                                             self.device_info[0]["runtime"].encode()])).hexdigest()
         path = os.path.join(self.compile_cache, digest)
         hit = os.path.exists(path)
         print(f"[sequencer] compile {exe.key & 0xFFFFFFFF:x} cache {'hit' if hit else 'miss'}", file=sys.stderr,

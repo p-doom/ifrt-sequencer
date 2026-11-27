@@ -89,8 +89,9 @@ def device_table() -> list[dict]:
     local = jax.local_devices()[0]
     kinds = [m.kind for m in local.addressable_memories()]
     attributes = {a: getattr(local, a) for a in DEVICE_ATTRIBUTES if hasattr(local, a)}
+    runtime = f"jaxlib {jax.lib.__version__}; {local.client.platform_version}"
     return [dict(id=d.id, platform=d.client.platform, kind=d.device_kind, repr=repr(d), attributes=attributes,
-                 memory_kinds=kinds, memory_ids=[d.id * len(kinds) + k for k in range(len(kinds))])
+                 memory_kinds=kinds, memory_ids=[d.id * len(kinds) + k for k in range(len(kinds))], runtime=runtime)
             for d in jax.devices()]
 
 

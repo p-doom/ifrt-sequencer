@@ -37,6 +37,15 @@ def test_worker_killed():
         cluster.close()
 
 
+def test_compile_failure_on_one_worker():
+    cluster = CpuCluster(num_workers=2, devices_per_worker=2, worker_module="compile_fault_worker")
+    try:
+        result = run_client("compile", cluster.address)
+        assert "worker 1 failed" in (result["error"] or ""), result
+    finally:
+        cluster.close()
+
+
 def test_sequenced_overlapping_programs_complete():
     cluster = CpuCluster(num_workers=2, devices_per_worker=2)
     try:

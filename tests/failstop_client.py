@@ -54,6 +54,16 @@ if scenario == "reorder":
     except jax.errors.JaxRuntimeError as e:
         report(error=str(e)[:300], seconds=time.monotonic() - t0)
 
+if scenario == "compile":
+    s = NamedSharding(Mesh(np.array(devs), ("x",), axis_types=auto), P("x"))
+    v = jax.device_put(np.ones((len(devs),), np.float32), s)
+    t0 = time.monotonic()
+    try:
+        jax.jit(lambda v: v * 2, out_shardings=s)(v).block_until_ready()
+        report(error=None)
+    except jax.errors.JaxRuntimeError as e:
+        report(error=str(e)[:300], seconds=time.monotonic() - t0)
+
 if scenario == "recover":
     # The same jitted function must keep working after the workers are replaced; only arrays are lost.
     mesh = Mesh(np.array(devs), ("x",), axis_types=auto)
