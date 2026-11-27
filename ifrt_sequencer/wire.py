@@ -3,8 +3,10 @@ import pickle
 import socket
 import struct
 import threading
+import time
 
 _HEADER = struct.Struct("<Q")
+CONNECT_TIMEOUT_SECONDS = 300.0
 
 
 def encode(obj) -> bytes:
@@ -22,7 +24,15 @@ class Conn:
 
     def __init__(self, address: str):
         host, port = address.rsplit(":", 1)
-        self.sock = socket.create_connection((host, int(port)))
+        deadline = time.monotonic() + CONNECT_TIMEOUT_SECONDS
+        while True:  # workers usually start before the sequencer listens
+            try:
+                self.sock = socket.create_connection((host, int(port)))
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.5)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.rfile = self.sock.makefile("rb", buffering=1 << 20)
         self.lock = threading.Lock()

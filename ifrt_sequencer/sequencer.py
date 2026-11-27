@@ -507,8 +507,8 @@ def error_response(op_id, e: Exception) -> ipb.IfrtResponse:
 
 
 class Service(gsvc.GrpcIfrtServiceServicer):
-    def __init__(self, seqr: Sequencer):
-        self.seqr = seqr
+    def __init__(self, ready: asyncio.Future):
+        self.ready = ready
         self.sessions: dict[int, Session] = {}
 
     async def GetVersion(self, request, context):
@@ -523,7 +523,8 @@ class Service(gsvc.GrpcIfrtServiceServicer):
     async def IfrtSession(self, request_iterator, context):
         md = dict(context.invocation_metadata())
         meta = gpb.GrpcIfrtSessionMetadata.FromString(md["ifrt-proxy-grpc-ifrt-session-metadata-bin"])
-        session = Session(self.seqr, next(self.seqr.sessions), meta.version)
+        seqr = await self.ready
+        session = Session(seqr, next(seqr.sessions), meta.version)
         self.sessions[session.id] = session
         responses: asyncio.Queue = asyncio.Queue()
         seq_num = itertools.count()
@@ -565,7 +566,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
                     resp.response_metadata.op_id = op_id
                     getattr(resp, field).CopyFrom(result)
                     responses.put_nowait(resp)
-                await self.seqr.drain()
+                await seqr.drain()
             await asyncio.gather(*pending)
             while not responses.empty():
                 await asyncio.sleep(0)
@@ -616,16 +617,19 @@ async def accept_workers(port: int, num_workers: int) -> tuple[list[Worker], lis
 
 
 async def serve(args):
+    # Serve the client right away; sessions wait until every worker has connected.
+    ready = asyncio.get_running_loop().create_future()
+    server = grpc.aio.server(options=[("grpc.max_send_message_length", -1),
+                                      ("grpc.max_receive_message_length", -1)])
+    gsvc.add_GrpcIfrtServiceServicer_to_server(Service(ready), server)
+    server.add_insecure_port(f"0.0.0.0:{args.grpc_port}")
+    await server.start()
+    print(f"[sequencer] serving IFRT proxy on port {args.grpc_port}", file=sys.stderr, flush=True)
     workers, device_info = await accept_workers(args.worker_port, args.num_workers)
     seqr = Sequencer(workers, device_info, args.watchdog_timeout)
     print(f"[sequencer] {len(workers)} workers, {len(device_info)} devices", file=sys.stderr, flush=True)
     tasks = [asyncio.create_task(seqr.read_worker(w)) for w in workers] + [asyncio.create_task(seqr.watchdog())]
-    server = grpc.aio.server(options=[("grpc.max_send_message_length", -1),
-                                      ("grpc.max_receive_message_length", -1)])
-    gsvc.add_GrpcIfrtServiceServicer_to_server(Service(seqr), server)
-    server.add_insecure_port(f"0.0.0.0:{args.grpc_port}")
-    await server.start()
-    print(f"[sequencer] serving IFRT proxy on port {args.grpc_port}", file=sys.stderr, flush=True)
+    ready.set_result(seqr)
     await server.wait_for_termination()
     for t in tasks:
         t.cancel()

@@ -17,6 +17,9 @@ grpc_port=$((61440 + (SLURM_JOB_ID * 2 + 1024) % 4096))
 worker_port=$((grpc_port + 1))
 num_workers=$((SLURM_JOB_NUM_NODES * wpn))
 cpus_per_node=${SLURM_JOB_CPUS_PER_NODE%%[(,]*}
+# Programs and cross-host copies on one device use different NCCL communicators on different streams; NCCL >= 2.26
+# orders their kernels by host launch order (which the log makes identical everywhere) only with this set.
+export NCCL_LAUNCH_ORDER_IMPLICIT=${NCCL_LAUNCH_ORDER_IMPLICIT:-1}
 python -m ifrt_sequencer.sequencer --grpc-port "$grpc_port" --worker-port "$worker_port" \
   --num-workers "$num_workers" ${IFRT_SEQUENCER_ARGS:-} &
 sequencer=$!

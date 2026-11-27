@@ -366,8 +366,6 @@ def main():
     parser.add_argument("--sequencer", required=True, help="HOST:PORT of the sequencer's worker port")
     args = parser.parse_args()
     faulthandler.register(signal.SIGUSR1, all_threads=True)
-    # Collectives from different programs share devices; NCCL orders them by host launch order, which the log fixes.
-    os.environ["NCCL_LAUNCH_ORDER_IMPLICIT"] = "1"
     jax.distributed.initialize()
     conn = wire.Conn(args.sequencer)
     conn.send(("hello", jax.process_index(), [d.id for d in jax.local_devices()],
