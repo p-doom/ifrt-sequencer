@@ -1,2 +1,4 @@
 ifrt_sequencer/_gen/
 __pycache__/
+MC_TTrace_*
+states/
