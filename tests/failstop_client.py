@@ -1,0 +1,55 @@
+"""Controller for fail-stop tests: runs work until JAX raises, then prints the error and elapsed seconds."""
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+from ifrt_sequencer import client
+
+scenario, address = sys.argv[1], sys.argv[2]
+client.connect(address)
+import jax  # noqa: E402
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P  # noqa: E402
+
+devs = jax.devices()
+auto = (jax.sharding.AxisType.Auto,)
+
+
+def report(**kw):
+    print("RESULT " + json.dumps(kw), flush=True)
+    os._exit(0)
+
+
+if scenario == "kill":
+    mesh = Mesh(np.array(devs), ("x",), axis_types=auto)
+    f = jax.jit(lambda v: v + v.sum(), out_shardings=NamedSharding(mesh, P("x")))
+    v = jax.device_put(np.ones((len(devs) * 4,), np.float32), NamedSharding(mesh, P("x")))
+    float(f(v).sum())
+    print("READY", flush=True)
+    t0 = None
+    try:
+        while True:
+            v = f(v)
+            float(v[0])
+            if t0 is None and os.path.exists(sys.argv[3]):
+                t0 = time.monotonic()
+    except jax.errors.JaxRuntimeError as e:
+        report(error=str(e)[:300], seconds_after_kill=time.monotonic() - t0 if t0 else None)
+
+if scenario == "reorder":
+    # Independent programs on overlapping device sets; with a sequencer their order is identical everywhere.
+    meshes = [Mesh(np.array(devs[i:] + devs[:i]), ("x",), axis_types=auto) for i in range(len(devs))]
+    fns, inputs = [], []
+    for m in meshes:
+        fns.append(jax.jit(lambda v: v.sum(), out_shardings=NamedSharding(m, P())))
+        inputs.append(jax.device_put(np.ones((len(devs) * 4,), np.float32), NamedSharding(m, P("x"))))
+    t0 = time.monotonic()
+    try:
+        for rnd in range(int(sys.argv[3])):
+            outs = [f(x) for f, x in zip(fns, inputs)]
+            assert all(float(o) == len(devs) * 4 for o in outs)
+        report(rounds=int(sys.argv[3]), seconds=time.monotonic() - t0)
+    except jax.errors.JaxRuntimeError as e:
+        report(error=str(e)[:300], seconds=time.monotonic() - t0)

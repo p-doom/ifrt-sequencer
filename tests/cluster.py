@@ -14,9 +14,11 @@ def free_port() -> int:
 
 
 class CpuCluster:
-    def __init__(self, num_workers: int, devices_per_worker: int, watchdog_timeout: float = 120.0, env=None):
+    def __init__(self, num_workers: int, devices_per_worker: int, watchdog_timeout: float = 120.0, env=None,
+                 worker_module: str = "ifrt_sequencer.worker"):
         self.grpc_port, worker_port, coord_port = free_port(), free_port(), free_port()
-        base = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONFAULTHANDLER="1", **(env or {}))
+        base = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONFAULTHANDLER="1",
+                    PYTHONPATH=os.path.dirname(os.path.abspath(__file__)), **(env or {}))
         self.log_dir = tempfile.mkdtemp(prefix="ifrtseq-")
         print(f"cluster logs: {self.log_dir}", flush=True)
         self.procs = [subprocess.Popen(
@@ -29,7 +31,7 @@ class CpuCluster:
                          SLURM_JOB_ID="1", SLURM_STEP_NODELIST="localhost", SLURM_NTASKS=str(num_workers),
                          SLURM_PROCID=str(i), SLURM_LOCALID=str(i), JAX_COORDINATOR_PORT=str(coord_port))
             self.procs.append(subprocess.Popen(
-                [sys.executable, "-m", "ifrt_sequencer.worker", "--sequencer", f"localhost:{worker_port}"],
+                [sys.executable, "-m", worker_module, "--sequencer", f"localhost:{worker_port}"],
                 env=env_i, **self.logs(f"worker{i}")))
         self.address = f"localhost:{self.grpc_port}"
         deadline = time.monotonic() + 120
