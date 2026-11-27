@@ -5,6 +5,8 @@
 # (its clique-id key includes the local device count).
 # Usage: slurm_run.sh WORKERS_PER_NODE COMMAND...  (COMMAND sees IFRT_SEQUENCER_ADDRESS)
 set -euo pipefail
+# All in one function: bash parses it completely before running, so editing this file cannot break a running job.
+main() {
 wpn=$1
 shift
 gpus=$SLURM_GPUS_ON_NODE
@@ -42,12 +44,16 @@ python -m ifrt_sequencer.sequencer --grpc-port "$grpc_port" --worker-port "$work
   ${IFRT_SEQUENCER_ARGS:-} &
 sequencer=$!
 # After a worker failure the sequencer aborts every worker; a fresh step reconnects as the next generation.
+# Three steps in a row that die within a minute mean the workers cannot start: give up.
 run_workers() {
-  while true; do
+  local quick=0
+  while [ $quick -lt 3 ]; do
+    local started=$SECONDS
     srun --overlap --propagate=NONE --ntasks="$num_workers" --ntasks-per-node="$wpn" --kill-on-bad-exit=1 \
       --cpus-per-task=$((cpus_per_node / wpn)) \
       bash -c "ulimit -l unlimited; ${local_ids:+export JAX_LOCAL_DEVICE_IDS=$local_ids;} \
                exec python -m ifrt_sequencer.worker --sequencer $head:$worker_port" || true
+    if [ $((SECONDS - started)) -lt 60 ]; then quick=$((quick + 1)); else quick=0; fi
     sleep 2
   done
 }
@@ -56,9 +62,10 @@ workers=$!
 IFRT_SEQUENCER_ADDRESS="$head:$grpc_port" "$@" &
 command=$!
 rc=0
-wait -n -p finished "$sequencer" "$command" || rc=$?
-if [ "$finished" = "$sequencer" ]; then
-  echo "slurm_run.sh: the sequencer exited (status $rc); stopping" >&2
+wait -n -p finished "$sequencer" "$command" "$workers" || rc=$?
+if [ "$finished" != "$command" ]; then
+  what=$([ "$finished" = "$sequencer" ] && echo "the sequencer exited" || echo "workers keep failing at startup")
+  echo "slurm_run.sh: $what; stopping" >&2
   kill "$command" 2>/dev/null || true
   rc=1
 fi
@@ -66,3 +73,5 @@ pkill -P "$workers" srun 2>/dev/null || true
 kill "$workers" "$sequencer" "$command" 2>/dev/null || true
 wait || true
 exit $rc
+}
+main "$@"

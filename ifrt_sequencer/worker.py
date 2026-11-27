@@ -5,6 +5,7 @@ Usage (one process per host or per GPU, inside a Slurm step): python -m ifrt_seq
 import argparse
 import collections
 import faulthandler
+import importlib
 import json
 import os
 import queue
@@ -463,6 +464,10 @@ def main():
     args = parser.parse_args()
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     jax.distributed.initialize()
+    if jax.devices()[0].platform == "gpu":
+        # Programs with Pallas Mosaic GPU kernels compile here: this registers the mosaic_gpu custom call, its MLIR
+        # passes and the CUDA paths they need (in a stock JAX process the kernel's own import does it).
+        importlib.import_module("jax.experimental.mosaic.gpu")
     conn = wire.Conn(args.sequencer)
     conn.send(("hello", jax.process_index(), [d.id for d in jax.local_devices()],
                device_table() if jax.process_index() == 0 else None))
