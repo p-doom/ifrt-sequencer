@@ -5,11 +5,15 @@ import jax
 from jax._src import xla_bridge
 from jax.extend.backend import ifrt_proxy
 
+CONNECT_TIMEOUT_SECONDS = 300
+
 
 def connect(address: str) -> None:
     # OSS jaxlib's proxy client defaults to ALTS credentials (xla/python/ifrt_proxy/common/grpc_credentials.cc).
     os.environ["IFRT_PROXY_USE_INSECURE_GRPC_CREDENTIALS"] = "true"
-    proxy = ifrt_proxy.get_client(f"grpc://{address}", ifrt_proxy.ClientConnectionOptions())
+    options = ifrt_proxy.ClientConnectionOptions()
+    options.connection_timeout_in_seconds = CONNECT_TIMEOUT_SECONDS  # the sequencer may still be starting
+    proxy = ifrt_proxy.get_client(f"grpc://{address}", options)
     # JAX resolves the device platform "gpu" to the backend named "cuda", so the proxy must be registered under
     # that name, after installed plugins (which register "cuda" themselves) are discovered.
     platform = {"gpu": "cuda", "cpu": "cpu"}[proxy.platform]
