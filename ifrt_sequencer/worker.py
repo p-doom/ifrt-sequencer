@@ -118,6 +118,9 @@ class Worker:
         self.applying = None
         self.applying_since = None
         self.completed = 0
+        self.transfers: list = []
+        self.landed: dict[int, threading.Event] = collections.defaultdict(threading.Event)
+        self.landed_lock = threading.Lock()
 
     def fatal(self, seq, msg):
         try:
@@ -133,6 +136,10 @@ class Worker:
                 if msg[0] == "abort":
                     print(f"[worker {self.index}] abort: {msg[1]}", file=sys.stderr, flush=True)
                     os._exit(1)
+                if msg[0] == "landed":
+                    with self.landed_lock:
+                        self.landed[msg[1]].set()
+                    continue
                 self.inbox.put(msg)
         except Exception as e:  # noqa: BLE001
             print(f"[worker {self.index}] lost sequencer: {e!r}", file=sys.stderr, flush=True)
@@ -256,12 +263,21 @@ class Worker:
         self.arrays[out_key] = local[d.id] if d.id in local else self.placeholder(
             arr.shape, arr.dtype, jax.sharding.SingleDeviceSharding(d))
 
+    def await_transfers(self):
+        # PjRt launches cross-host transfers from its per-device threads but a single-device program on this thread,
+        # so a later program could reach the GPU before an earlier transfer and deadlock against a peer that launched
+        # in log order. PjRt exposes no launch signal, so wait until this worker's transfers have landed.
+        while self.transfers:
+            self.transfers.pop(0)()
+
     def op_copy(self, seq, payload, keys, dst_ids, semantics, out_keys, out_shardings):
+        self.await_transfers()
         arrays = [self.arrays[k] for k in keys]
         dst = _jax.DeviceList(tuple(self.devices[i] for i in dst_ids))
         shardings = [self.sharding(s) for s in out_shardings]
-        received = {self.devices[d] for a in arrays for s, d in zip(a.sharding._device_assignment, dst_ids, strict=True)
-                    if self.owns([d]) and not self.owns([s.id])}
+        pairs = [(s.id, d) for a in arrays for s, d in zip(a.sharding._device_assignment, dst_ids, strict=True)]
+        sends = any(self.owns([s]) and not self.owns([d]) for s, d in pairs)
+        received = {self.devices[d] for s, d in pairs if self.owns([d]) and not self.owns([s])}
         outs = xla_client.batched_copy_array_to_devices_with_sharding(
             arrays, [dst] * len(arrays), shardings, [COPY_SEMANTICS[semantics]] * len(arrays))
         for k, out in zip(out_keys, outs, strict=True):
@@ -269,6 +285,16 @@ class Worker:
         if received:
             shards = [s.data for out in outs for s in out.addressable_shards if s.device in received]
             self.reply_async(seq, lambda: [s.block_until_ready() for s in shards] and None)
+            self.transfers.append(lambda: [s.block_until_ready() for s in shards])
+        if sends:
+            self.transfers.append(lambda: self.wait_landed(out_keys[0]))
+
+    def wait_landed(self, key):
+        with self.landed_lock:
+            event = self.landed[key]
+        event.wait()
+        with self.landed_lock:
+            del self.landed[key]
 
     def op_remap(self, seq, payload, key, out_key, out_ids):
         arr = self.arrays[key]
@@ -383,6 +409,7 @@ class Worker:
             for k, (aval, sharding) in zip(out_keys, outs, strict=True):
                 self.arrays[k] = jax_array.ArrayImpl(aval, sharding, [], committed=True)
             return
+        self.await_transfers()
         results = exe.execute_sharded([self.arrays[k] for k in arg_keys], with_tokens=True)
         token = results.consume_token()
         for k, (aval, sharding), shards in zip(out_keys, outs, results.disassemble_into_single_device_arrays(),

@@ -4,6 +4,7 @@ Usage: python -m ifrt_sequencer.sequencer --grpc-port P --worker-port Q --num-wo
 """
 import argparse
 import asyncio
+import functools
 import hashlib
 import itertools
 import os
@@ -134,7 +135,6 @@ class Sequencer:
         self.waiting: dict[int, tuple[asyncio.Future, set[int], dict]] = {}
         self.failed: str | None = None
         self.lost = asyncio.Event()
-        self.barrier: asyncio.Future | None = None
 
     def owners(self, devices) -> set[int]:
         return {self.owner[d] for d in devices}
@@ -166,6 +166,13 @@ class Sequencer:
             del self.waiting[seq]
             if not fut.done():
                 fut.set_result(results)
+
+    def landed(self, senders: set[int], key: int, fut: asyncio.Future):
+        """Tell the senders of a cross-host copy that its receivers hold the data (see Worker.await_transfers)."""
+        if fut.exception() is None:
+            for w in self.workers:
+                if w.index in senders:
+                    w.writer.write(wire.encode(("landed", key)))
 
     def fail(self, reason: str):
         if self.failed is not None:
@@ -402,17 +409,14 @@ class Session:
             for meta in metas:
                 meta.deleted = True
         owner = self.seqr.owner
-        receivers = {owner[d] for meta in metas for s, d in zip(meta.devices, dst, strict=True) if owner[s] != owner[d]}
+        remote = [(s, d) for meta in metas for s, d in zip(meta.devices, dst, strict=True) if owner[s] != owner[d]]
         fut = self.seqr.append("copy", ([self.key(h) for h in req.array_handles], dst, int(req.copy_semantics),
                                         [self.key(h) for h in handles],
                                         [self.arrays[h].sharding.SerializeToString() for h in handles]),
-                               reply_from=receivers)
+                               reply_from={owner[d] for _, d in remote})
         if fut is not None:
-            # PjRt launches cross-host transfers from per-device threads, so a program appended later can reach the
-            # GPU first; with NCCL's implicit launch order that deadlocks against the peer, which launched in log
-            # order. Nothing more enters the log until the transfers have landed.
-            fut.add_done_callback(lambda f: f.exception())
-            self.seqr.barrier = fut
+            fut.add_done_callback(functools.partial(self.seqr.landed, {owner[s] for s, _ in remote},
+                                                    self.key(handles[0])))
         return ipb.CopyArraysResponse(array_handles=handles)
 
     def remap_arrays(self, req):
@@ -682,8 +686,6 @@ class Service(gsvc.GrpcIfrtServiceServicer):
                     responses.put_nowait(error_response(op_id, ProxyError(
                         grpc.StatusCode.UNAVAILABLE, f"no workers connected within {self.args.watchdog_timeout:.0f}s")))
                     continue
-                if session.seqr.barrier is not None and not session.seqr.barrier.done():
-                    await asyncio.wait([session.seqr.barrier])
                 try:
                     field, result = session.handle(request)
                 except Exception as e:  # noqa: BLE001
