@@ -4,12 +4,15 @@ Usage: python -m ifrt_sequencer.sequencer --grpc-port P --worker-port Q --num-wo
 """
 import argparse
 import asyncio
+import hashlib
 import itertools
+import os
 import sys
 import time
 import traceback
 
 import grpc
+import jaxlib.version
 
 from ifrt_sequencer import wire
 from ifrt_sequencer.pb import (gpb, gsvc, ipb, sharding_pb2, sharding_serdes_pb2, types_pb2, xla_compiler_pb2,
@@ -108,8 +111,10 @@ class Worker:
 class Sequencer:
     """Owns the global log. Every method that appends runs on the event loop without awaiting in between."""
 
-    def __init__(self, generation: int, workers: list[Worker], device_info: list[dict], watchdog_timeout: float):
+    def __init__(self, generation: int, workers: list[Worker], device_info: list[dict], watchdog_timeout: float,
+                 compile_cache: str):
         self.generation = generation
+        self.compile_cache = compile_cache
         self.workers = workers
         self.device_info = device_info
         self.owner = {d: w.index for w in workers for d in w.devices}
@@ -182,7 +187,16 @@ class Sequencer:
             self.fail(f"sequencer error handling worker {w.index}: {traceback.format_exc()}")
 
     def compile(self, exe: Executable):
-        fut = self.append("compile", (exe.key, exe.program, exe.options, exe.devices),
+        # Hit or miss is decided here, once, so every participant either loads or compiles; a mixed decision would
+        # strand the compiling ones in XLA's cross-process autotuning exchange.
+        digest = hashlib.sha256(b"\0".join([exe.program, exe.options, repr(exe.devices).encode(),
+                                             self.device_info[0]["kind"].encode(),
+                                             jaxlib.version.__version__.encode()])).hexdigest()
+        path = os.path.join(self.compile_cache, digest)
+        hit = os.path.exists(path)
+        print(f"[sequencer] compile {exe.key & 0xFFFFFFFF:x} cache {'hit' if hit else 'miss'}", file=sys.stderr,
+              flush=True)
+        fut = self.append("compile", (exe.key, exe.program, exe.options, exe.devices, path, hit),
                           reply_from=self.owners(exe.devices))
 
         async def finish():
@@ -543,7 +557,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
         them), recompile every live executable on it, and resume. Arrays of the failed generation are lost."""
         for generation in itertools.count():
             workers, device_info = await accept_workers(self.args.worker_port, self.args.num_workers)
-            seqr = Sequencer(generation, workers, device_info, self.args.watchdog_timeout)
+            seqr = Sequencer(generation, workers, device_info, self.args.watchdog_timeout, self.args.compile_cache)
             print(f"[sequencer] generation {generation}: {len(workers)} workers, {len(device_info)} devices",
                   file=sys.stderr, flush=True)
             tasks = [asyncio.create_task(seqr.read_worker(w)) for w in workers]
@@ -684,6 +698,7 @@ def main():
     parser.add_argument("--worker-port", type=int, required=True)
     parser.add_argument("--num-workers", type=int, required=True)
     parser.add_argument("--watchdog-timeout", type=float, default=600.0)
+    parser.add_argument("--compile-cache", required=True, help="directory shared by all workers")
     asyncio.run(serve(parser.parse_args()))
 
 

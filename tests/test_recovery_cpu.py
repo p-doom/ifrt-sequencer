@@ -24,5 +24,7 @@ def test_recover_after_worker_killed():
         out, _ = proc.communicate(timeout=300)
         result = json.loads([l for l in out.splitlines() if l.startswith("RESULT ")][-1][len("RESULT "):])
         assert result["error"] and result["recovered"], result
+        log = open(os.path.join(cluster.log_dir, "sequencer.log")).read()
+        assert "generation 1" in log and "cache hit" in log, log[-2000:]
     finally:
         cluster.close()

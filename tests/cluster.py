@@ -26,7 +26,8 @@ class CpuCluster:
         self.sequencer = subprocess.Popen(
             [sys.executable, "-m", "ifrt_sequencer.sequencer", "--grpc-port", str(self.grpc_port),
              "--worker-port", str(self.worker_port), "--num-workers", str(num_workers),
-             "--watchdog-timeout", str(watchdog_timeout)], env=self.base, **self.logs("sequencer"))
+             "--watchdog-timeout", str(watchdog_timeout), "--compile-cache", tempfile.mkdtemp(prefix="cache-")],
+            env=self.base, **self.logs("sequencer"))
         self.workers = self.start_workers()
         self.address = f"localhost:{self.grpc_port}"
         deadline = time.monotonic() + 120

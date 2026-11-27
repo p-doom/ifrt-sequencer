@@ -291,14 +291,23 @@ class Worker:
         (serialized,) = layout.__getstate__()
         self.reply(seq, serialized)
 
-    def op_compile(self, seq, payload, key, program, options, device_ids):
+    def op_compile(self, seq, payload, key, program, options, device_ids, cache_path, hit):
         if not self.owns(device_ids):
             return
         devices = tuple(self.devices[i] for i in device_ids)
         mlir_text = xla_client._xla.mlir.deserialize_portable_artifact(program)
         copts = xla_client.CompileOptions.ParseFromString(
             xla_compiler_pb2.XlaCompileOptionsProto.FromString(options).compile_options.SerializeToString())
-        exe = self.client.compile_and_load(mlir_text, _jax.DeviceList(devices), copts)
+        if hit:
+            with open(cache_path, "rb") as f:
+                exe = self.client.deserialize_executable(f.read(), _jax.DeviceList(devices), copts)
+        else:
+            exe = self.client.compile_and_load(mlir_text, _jax.DeviceList(devices), copts)
+            if self.index == min(d.process_index for d in devices):
+                tmp = f"{cache_path}.tmp{os.getpid()}"
+                with open(tmp, "wb") as f:
+                    f.write(self.client.serialize_executable(exe))
+                os.replace(tmp, cache_path)
         self.exes[key] = exe
         result_types = main_result_types(mlir_text)
         op_shardings = exe.get_output_shardings()
