@@ -16,7 +16,7 @@ log in order.
 ```bash
 python -m ifrt_sequencer.build_protos    # once, generates ifrt_sequencer/_gen from protos/ (XLA 187a5eb5)
 # inside an sbatch allocation, one worker per host:
-IFRT_SEQUENCER_COMPILE_CACHE=/shared/dir scripts/slurm_run.sh 1 python my_program.py
+IFRT_SEQUENCER_COMPILE_CACHE=/cache/dir scripts/slurm_run.sh 1 python my_program.py
 ```
 
 `my_program.py` calls `ifrt_sequencer.client.connect(os.environ["IFRT_SEQUENCER_ADDRESS"])` before using JAX.
@@ -30,8 +30,8 @@ controller's host.
   `JaxRuntimeError` on the controller. `slurm_run.sh` restarts the workers, and the sequencer recompiles every
   live executable on them (from `--compile-cache` when possible). Jitted functions keep working; arrays created
   before the failure are lost and must be restored.
-- **Compile cache.** Executables are cached on a shared directory. The sequencer decides hit or miss once for all
-  participating workers.
+- **Compilation.** One participating worker compiles each program. The sequencer keeps the binary in
+  `--compile-cache`, and every participant loads that same binary, so all of them run identical code.
 - **Not supported.** Host callbacks, colocated Python, string arrays and `ReshardArrays` (use `reshard`) fail
   with `UNIMPLEMENTED`.
 

@@ -75,6 +75,18 @@ def single_device_sharding(device_id: int) -> sharding_pb2.ShardingProto:
     return out
 
 
+def read_file(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_file_atomic(path: str, data: bytes):
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
 class ArrayMeta:
     __slots__ = ("sharding", "devices", "deleted", "generation")
 
@@ -186,8 +198,8 @@ class Sequencer:
             self.fail(f"sequencer error handling worker {w.index}: {traceback.format_exc()}")
 
     def compile(self, exe: Executable):
-        # Hit or miss is decided here, once, so every participant either loads or compiles; a mixed decision would
-        # strand the compiling ones in XLA's cross-process autotuning exchange.
+        # One worker compiles and every participant loads that binary. Compiling on each participant lets the
+        # executables diverge (autotuning), which the fingerprint check below would turn into a failure.
         digest = hashlib.sha256(b"\0".join([exe.program, exe.options, repr(exe.devices).encode(),
                                              self.device_info[0]["kind"].encode(),
                                              self.device_info[0]["runtime"].encode()])).hexdigest()
@@ -195,16 +207,29 @@ class Sequencer:
         hit = os.path.exists(path)
         print(f"[sequencer] compile {exe.key & 0xFFFFFFFF:x} cache {'hit' if hit else 'miss'}", file=sys.stderr,
               flush=True)
-        fut = self.append("compile", (exe.key, exe.program, exe.options, exe.devices, path, hit),
-                          reply_from=self.owners(exe.devices))
+        owners = self.owners(exe.devices)
+        compiler = min(owners)
+        compiled = None
+        if not hit:
+            options = xla_compiler_pb2.XlaCompileOptionsProto.FromString(exe.options)
+            # Sharded autotuning would wait for the other participants, which do not compile.
+            options.compile_options.executable_build_options.debug_options.xla_gpu_shard_autotuning = False
+            compiled = self.append("compile", (exe.devices,), {compiler: (exe.program, options.SerializeToString())},
+                                   reply_from={compiler})
 
         async def finish():
-            results = await fut
+            if compiled is None:
+                binary = await asyncio.to_thread(read_file, path)
+            else:
+                binary = (await compiled)[compiler]
+                await asyncio.to_thread(write_file_atomic, path, binary)
+            results = await self.append("load", (exe.key, exe.options, exe.devices),
+                                        {w: (exe.program, binary) for w in owners}, reply_from=owners)
             fingerprints = {w: r["fingerprint"] for w, r in results.items()}
             if len(set(fingerprints.values())) != 1:
-                self.fail(f"compile produced different executables across workers: {fingerprints}")
+                self.fail(f"workers loaded different executables: {fingerprints}")
                 raise ProxyError(grpc.StatusCode.ABORTED, "executable fingerprint mismatch across workers")
-            exe.set_meta(results[min(results)])
+            exe.set_meta(results[compiler])
             self.append("exe_meta", (exe.key, exe.meta["out_specs"]))
         return finish()
 
@@ -454,6 +479,8 @@ class Session:
             req.compile_options.data).compile_options.executable_build_options
         if not build.HasField("device_assignment"):
             raise unimplemented("compile without device_assignment")
+        if not build.HasField("debug_options"):
+            raise unimplemented("compile without debug_options")
         da = build.device_assignment
         devices = tuple(da.computation_devices[c].replica_device_ids[r]
                         for r in range(da.replica_count) for c in range(da.computation_count))
@@ -697,7 +724,7 @@ def main():
     parser.add_argument("--worker-port", type=int, required=True)
     parser.add_argument("--num-workers", type=int, required=True)
     parser.add_argument("--watchdog-timeout", type=float, default=600.0)
-    parser.add_argument("--compile-cache", required=True, help="directory shared by all workers")
+    parser.add_argument("--compile-cache", required=True, help="directory for compiled executables")
     asyncio.run(serve(parser.parse_args()))
 
 

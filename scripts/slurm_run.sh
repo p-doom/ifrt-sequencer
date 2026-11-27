@@ -21,7 +21,7 @@ cpus_per_node=${SLURM_JOB_CPUS_PER_NODE%%[(,]*}
 # orders their kernels by host launch order (which the log makes identical everywhere) only with this set.
 export NCCL_LAUNCH_ORDER_IMPLICIT=${NCCL_LAUNCH_ORDER_IMPLICIT:-1}
 python -m ifrt_sequencer.sequencer --grpc-port "$grpc_port" --worker-port "$worker_port" \
-  --num-workers "$num_workers" --compile-cache "${IFRT_SEQUENCER_COMPILE_CACHE:?shared directory}" \
+  --num-workers "$num_workers" --compile-cache "${IFRT_SEQUENCER_COMPILE_CACHE:?cache directory}" \
   ${IFRT_SEQUENCER_ARGS:-} &
 sequencer=$!
 # After a worker failure the sequencer aborts every worker; a fresh step reconnects as the next generation.
