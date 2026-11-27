@@ -134,6 +134,7 @@ class Sequencer:
         self.waiting: dict[int, tuple[asyncio.Future, set[int], dict]] = {}
         self.failed: str | None = None
         self.lost = asyncio.Event()
+        self.barrier: asyncio.Future | None = None
 
     def owners(self, devices) -> set[int]:
         return {self.owner[d] for d in devices}
@@ -400,9 +401,18 @@ class Session:
         if req.copy_semantics == types_pb2.ARRAY_COPY_SEMANTICS_DONATE_INPUT:
             for meta in metas:
                 meta.deleted = True
-        self.seqr.append("copy", ([self.key(h) for h in req.array_handles], dst, int(req.copy_semantics),
-                                  [self.key(h) for h in handles],
-                                  [self.arrays[h].sharding.SerializeToString() for h in handles]))
+        owner = self.seqr.owner
+        receivers = {owner[d] for meta in metas for s, d in zip(meta.devices, dst, strict=True) if owner[s] != owner[d]}
+        fut = self.seqr.append("copy", ([self.key(h) for h in req.array_handles], dst, int(req.copy_semantics),
+                                        [self.key(h) for h in handles],
+                                        [self.arrays[h].sharding.SerializeToString() for h in handles]),
+                               reply_from=receivers)
+        if fut is not None:
+            # PjRt launches cross-host transfers from per-device threads, so a program appended later can reach the
+            # GPU first; with NCCL's implicit launch order that deadlocks against the peer, which launched in log
+            # order. Nothing more enters the log until the transfers have landed.
+            fut.add_done_callback(lambda f: f.exception())
+            self.seqr.barrier = fut
         return ipb.CopyArraysResponse(array_handles=handles)
 
     def copy_to_host_buffer(self, req):
@@ -640,6 +650,8 @@ class Service(gsvc.GrpcIfrtServiceServicer):
             async for request in request_iterator:
                 op_id = request.request_metadata.op_id
                 session.seqr = await self.current
+                if session.seqr.barrier is not None and not session.seqr.barrier.done():
+                    await asyncio.wait([session.seqr.barrier])
                 try:
                     field, result = session.handle(request)
                 except Exception as e:  # noqa: BLE001

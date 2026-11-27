@@ -260,10 +260,15 @@ class Worker:
         arrays = [self.arrays[k] for k in keys]
         dst = _jax.DeviceList(tuple(self.devices[i] for i in dst_ids))
         shardings = [self.sharding(s) for s in out_shardings]
+        received = {self.devices[d] for a in arrays for s, d in zip(a.sharding._device_assignment, dst_ids, strict=True)
+                    if self.owns([d]) and not self.owns([s.id])}
         outs = xla_client.batched_copy_array_to_devices_with_sharding(
             arrays, [dst] * len(arrays), shardings, [COPY_SEMANTICS[semantics]] * len(arrays))
         for k, out in zip(out_keys, outs, strict=True):
             self.arrays[k] = out
+        if received:
+            shards = [s.data for out in outs for s in out.addressable_shards if s.device in received]
+            self.reply_async(seq, lambda: [s.block_until_ready() for s in shards] and None)
 
     def owns(self, device_ids) -> bool:
         return any(self.devices[d].process_index == self.index for d in device_ids)
