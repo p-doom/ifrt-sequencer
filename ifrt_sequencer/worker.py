@@ -139,9 +139,10 @@ class Worker:
             with self.pending_cv:
                 pending_age = now - self.pending[0][2] if self.pending else None
             applying_since = self.applying_since
+            in_use = max((d.memory_stats() or {}).get("bytes_in_use", 0) for d in jax.local_devices())
             self.conn.send(("progress", self.applied, self.applying,
                             None if applying_since is None else now - applying_since, self.completed,
-                            pending_age))
+                            pending_age, len(self.arrays), in_use))
 
     def completion_loop(self):
         while True:

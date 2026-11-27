@@ -19,6 +19,7 @@ PROTOCOL_MIN, PROTOCOL_MAX = 16, 25
 SERDES_MAX = 1
 MINTED_HANDLE_BASE = 1 << 48
 WRITE_HIGH_WATER = 64 << 20
+STATUS_SECONDS = 60.0
 SINGLE = "xla::ifrt::SingleDeviceSharding"
 HLO = "xla::ifrt::HloSharding"
 EVEN = "xla::ifrt::ConcreteEvenSharding"
@@ -173,13 +174,20 @@ class Sequencer:
             self.fail(f"sequencer error handling worker {w.index}: {traceback.format_exc()}")
 
     async def watchdog(self):
+        last_status = time.monotonic()
         while self.failed is None:
             await asyncio.sleep(1.0)
             now = time.monotonic()
+            if now - last_status > STATUS_SECONDS and all(w.progress for w in self.workers):
+                last_status = now
+                print(f"[sequencer] status: applied={min(w.progress[1] for w in self.workers)} "
+                      f"arrays(max/worker)={max(w.progress[6] for w in self.workers)} "
+                      f"bytes_in_use(max/device)={max(w.progress[7] for w in self.workers)}",
+                      file=sys.stderr, flush=True)
             for w in self.workers:
                 if w.progress is None:
                     continue
-                seen, applied, applying, applying_age, completed, pending_age = w.progress
+                seen, applied, applying, applying_age, completed, pending_age, _, _ = w.progress
                 stale = now - seen
                 if applying_age is not None and applying_age + stale > self.watchdog_timeout:
                     self.fail(f"watchdog: worker {w.index} stuck applying seq {applying} for "
