@@ -23,13 +23,21 @@ export NCCL_LAUNCH_ORDER_IMPLICIT=${NCCL_LAUNCH_ORDER_IMPLICIT:-1}
 python -m ifrt_sequencer.sequencer --grpc-port "$grpc_port" --worker-port "$worker_port" \
   --num-workers "$num_workers" ${IFRT_SEQUENCER_ARGS:-} &
 sequencer=$!
-srun --overlap --propagate=NONE --ntasks="$num_workers" --ntasks-per-node="$wpn" --kill-on-bad-exit=1 \
-  --cpus-per-task=$((cpus_per_node / wpn)) \
-  bash -c "ulimit -l unlimited; ${local_ids:+export JAX_LOCAL_DEVICE_IDS=$local_ids;} \
-           exec python -m ifrt_sequencer.worker --sequencer $head:$worker_port" &
+# After a worker failure the sequencer aborts every worker; a fresh step reconnects as the next generation.
+run_workers() {
+  while true; do
+    srun --overlap --propagate=NONE --ntasks="$num_workers" --ntasks-per-node="$wpn" --kill-on-bad-exit=1 \
+      --cpus-per-task=$((cpus_per_node / wpn)) \
+      bash -c "ulimit -l unlimited; ${local_ids:+export JAX_LOCAL_DEVICE_IDS=$local_ids;} \
+               exec python -m ifrt_sequencer.worker --sequencer $head:$worker_port" || true
+    sleep 2
+  done
+}
+run_workers &
 workers=$!
 rc=0
 IFRT_SEQUENCER_ADDRESS="$head:$grpc_port" "$@" || rc=$?
 kill "$workers" "$sequencer" 2>/dev/null || true
+pkill -P "$workers" srun 2>/dev/null || true
 wait || true
 exit $rc

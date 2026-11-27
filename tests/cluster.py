@@ -16,23 +16,18 @@ def free_port() -> int:
 class CpuCluster:
     def __init__(self, num_workers: int, devices_per_worker: int, watchdog_timeout: float = 120.0, env=None,
                  worker_module: str = "ifrt_sequencer.worker"):
-        self.grpc_port, worker_port, coord_port = free_port(), free_port(), free_port()
-        base = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONFAULTHANDLER="1",
-                    PYTHONPATH=os.path.dirname(os.path.abspath(__file__)), **(env or {}))
+        self.num_workers, self.devices_per_worker, self.worker_module = num_workers, devices_per_worker, worker_module
+        self.grpc_port, self.worker_port = free_port(), free_port()
+        self.base = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONFAULTHANDLER="1",
+                         PYTHONPATH=os.path.dirname(os.path.abspath(__file__)), **(env or {}))
         self.log_dir = tempfile.mkdtemp(prefix="ifrtseq-")
         print(f"cluster logs: {self.log_dir}", flush=True)
-        self.procs = [subprocess.Popen(
+        self.generation = 0
+        self.sequencer = subprocess.Popen(
             [sys.executable, "-m", "ifrt_sequencer.sequencer", "--grpc-port", str(self.grpc_port),
-             "--worker-port", str(worker_port), "--num-workers", str(num_workers),
-             "--watchdog-timeout", str(watchdog_timeout)], env=base, **self.logs("sequencer"))]
-        for i in range(num_workers):
-            env_i = dict(base, JAX_PLATFORMS="cpu", JAX_CPU_COLLECTIVES_IMPLEMENTATION="gloo",
-                         XLA_FLAGS=f"--xla_force_host_platform_device_count={devices_per_worker}",
-                         SLURM_JOB_ID="1", SLURM_STEP_NODELIST="localhost", SLURM_NTASKS=str(num_workers),
-                         SLURM_PROCID=str(i), SLURM_LOCALID=str(i), JAX_COORDINATOR_PORT=str(coord_port))
-            self.procs.append(subprocess.Popen(
-                [sys.executable, "-m", worker_module, "--sequencer", f"localhost:{worker_port}"],
-                env=env_i, **self.logs(f"worker{i}")))
+             "--worker-port", str(self.worker_port), "--num-workers", str(num_workers),
+             "--watchdog-timeout", str(watchdog_timeout)], env=self.base, **self.logs("sequencer"))
+        self.workers = self.start_workers()
         self.address = f"localhost:{self.grpc_port}"
         deadline = time.monotonic() + 120
         while True:
@@ -40,10 +35,36 @@ class CpuCluster:
                 socket.create_connection(("localhost", self.grpc_port), timeout=1).close()
                 return
             except OSError:
-                if time.monotonic() > deadline or any(p.poll() is not None for p in self.procs):
+                if time.monotonic() > deadline or self.sequencer.poll() is not None:
                     self.close()
                     raise RuntimeError("cluster did not come up")
                 time.sleep(0.2)
+
+    @property
+    def procs(self):
+        return [self.sequencer, *self.workers]
+
+    def start_workers(self):
+        coord_port = free_port()
+        workers = []
+        for i in range(self.num_workers):
+            env_i = dict(self.base, JAX_PLATFORMS="cpu", JAX_CPU_COLLECTIVES_IMPLEMENTATION="gloo",
+                         XLA_FLAGS=f"--xla_force_host_platform_device_count={self.devices_per_worker}",
+                         SLURM_JOB_ID="1", SLURM_STEP_NODELIST="localhost", SLURM_NTASKS=str(self.num_workers),
+                         SLURM_PROCID=str(i), SLURM_LOCALID=str(i), JAX_COORDINATOR_PORT=str(coord_port))
+            workers.append(subprocess.Popen(
+                [sys.executable, "-m", self.worker_module, "--sequencer", f"localhost:{self.worker_port}"],
+                env=env_i, **self.logs(f"worker{i}_gen{self.generation}")))
+        return workers
+
+    def respawn_workers(self):
+        """What the Slurm launcher does after a failure: kill what is left, start a fresh set."""
+        for p in self.workers:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        self.generation += 1
+        self.workers = self.start_workers()
 
     def logs(self, name):
         f = open(os.path.join(self.log_dir, f"{name}.log"), "w")

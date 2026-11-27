@@ -74,17 +74,23 @@ def single_device_sharding(device_id: int) -> sharding_pb2.ShardingProto:
 
 
 class ArrayMeta:
-    __slots__ = ("sharding", "devices", "deleted")
+    __slots__ = ("sharding", "devices", "deleted", "generation")
 
-    def __init__(self, sharding: sharding_pb2.ShardingProto, devices: tuple[int, ...]):
+    def __init__(self, sharding: sharding_pb2.ShardingProto, devices: tuple[int, ...], generation: int):
         self.sharding = sharding
         self.devices = devices
         self.deleted = False
+        self.generation = generation
 
 
 class Executable:
-    def __init__(self, devices, meta):
+    def __init__(self, key, program, options, devices):
+        self.key = key
+        self.program = program
+        self.options = options
         self.devices = devices
+
+    def set_meta(self, meta):
         self.meta = meta
         self.out_shardings = [sharding_pb2.ShardingProto.FromString(b) for _, _, b in meta["out_specs"]]
         self.donated = frozenset(meta["donated"])
@@ -102,7 +108,8 @@ class Worker:
 class Sequencer:
     """Owns the global log. Every method that appends runs on the event loop without awaiting in between."""
 
-    def __init__(self, workers: list[Worker], device_info: list[dict], watchdog_timeout: float):
+    def __init__(self, generation: int, workers: list[Worker], device_info: list[dict], watchdog_timeout: float):
+        self.generation = generation
         self.workers = workers
         self.device_info = device_info
         self.owner = {d: w.index for w in workers for d in w.devices}
@@ -110,7 +117,7 @@ class Sequencer:
         self.seq = itertools.count(1)
         self.waiting: dict[int, tuple[asyncio.Future, set[int], dict]] = {}
         self.failed: str | None = None
-        self.sessions = itertools.count(1)
+        self.lost = asyncio.Event()
 
     def owners(self, devices) -> set[int]:
         return {self.owner[d] for d in devices}
@@ -154,6 +161,7 @@ class Sequencer:
         self.waiting.clear()
         for w in self.workers:
             w.writer.write(wire.encode(("abort", reason)))
+        self.lost.set()
 
     async def read_worker(self, w: Worker):
         try:
@@ -172,6 +180,20 @@ class Sequencer:
             self.fail(f"worker {w.index} connection lost: {e!r}")
         except Exception:  # noqa: BLE001 - a dead reader would silently stall every reply from this worker
             self.fail(f"sequencer error handling worker {w.index}: {traceback.format_exc()}")
+
+    def compile(self, exe: Executable):
+        fut = self.append("compile", (exe.key, exe.program, exe.options, exe.devices),
+                          reply_from=self.owners(exe.devices))
+
+        async def finish():
+            results = await fut
+            fingerprints = {w: r["fingerprint"] for w, r in results.items()}
+            if len(set(fingerprints.values())) != 1:
+                self.fail(f"compile produced different executables across workers: {fingerprints}")
+                raise ProxyError(grpc.StatusCode.ABORTED, "executable fingerprint mismatch across workers")
+            exe.set_meta(results[min(results)])
+            self.append("exe_meta", (exe.key, exe.meta["out_specs"]))
+        return finish()
 
     async def watchdog(self):
         last_status = time.monotonic()
@@ -203,8 +225,8 @@ class Sequencer:
 
 
 class Session:
-    def __init__(self, seqr: Sequencer, session_id: int, version):
-        self.seqr = seqr
+    def __init__(self, session_id: int, version):
+        self.seqr: Sequencer | None = None  # the current generation, set before each request
         self.id = session_id
         self.version = version
         self.arrays: dict[int, ArrayMeta] = {}
@@ -221,7 +243,7 @@ class Session:
         return next(self.minted)
 
     def put_array(self, handle, sharding):
-        self.arrays[handle] = ArrayMeta(sharding, sharding_devices(sharding))
+        self.arrays[handle] = ArrayMeta(sharding, sharding_devices(sharding), self.seqr.generation)
 
     def array(self, handle) -> ArrayMeta:
         meta = self.arrays.get(handle)
@@ -229,6 +251,8 @@ class Session:
             raise ProxyError(grpc.StatusCode.NOT_FOUND, f"unknown array handle {handle}")
         if meta.deleted:
             raise ProxyError(grpc.StatusCode.FAILED_PRECONDITION, f"array {handle} was deleted or donated")
+        if meta.generation != self.seqr.generation:
+            raise ProxyError(grpc.StatusCode.DATA_LOSS, f"array {handle} was lost when its workers failed")
         return meta
 
     def store_host_buffer(self, handle, data):
@@ -373,17 +397,24 @@ class Session:
             raise ProxyError(grpc.StatusCode.NOT_FOUND, f"unknown array handle {req.array_handle}")
         return ipb.IsArrayDeletedResponse(deleted=meta.deleted)
 
+    def live(self, handles) -> list[int]:
+        """Worker keys of the handles whose arrays exist in the current generation."""
+        return [self.key(h) for h in handles if self.arrays[h].generation == self.seqr.generation]
+
     def delete_array(self, req):
         for h in req.array_handle:
             self.arrays[h].deleted = True
-        self.seqr.append("delete", ([self.key(h) for h in req.array_handle],))
+        self.seqr.append("delete", (self.live(req.array_handle),))
         return ipb.DeleteArrayResponse(deletion_future_handle=self.mint())
 
     def destruct_array(self, req):
-        missing = [h for h in req.array_handle if self.arrays.pop(h, None) is None]
+        missing = [h for h in req.array_handle if h not in self.arrays]
         if missing:
             raise ProxyError(grpc.StatusCode.NOT_FOUND, f"unknown array handles {missing}")
-        self.seqr.append("destruct", ([self.key(h) for h in req.array_handle],))
+        keys = self.live(req.array_handle)
+        for h in req.array_handle:
+            del self.arrays[h]
+        self.seqr.append("destruct", (keys,))
         return ipb.DestructArrayResponse()
 
     def get_default_layout(self, req):
@@ -414,19 +445,13 @@ class Session:
         devices = tuple(da.computation_devices[c].replica_device_ids[r]
                         for r in range(da.replica_count) for c in range(da.computation_count))
         handle = self.mint()
-        participants = self.seqr.owners(devices)
-        fut = self.seqr.append("compile", (self.key(handle), req.program.data, req.compile_options.data, devices),
-                               reply_from=participants)
+        exe = Executable(self.key(handle), req.program.data, req.compile_options.data, devices)
+        compiled = self.seqr.compile(exe)
 
         async def finish():
-            results = await fut
-            fingerprints = {w: r["fingerprint"] for w, r in results.items()}
-            if len(set(fingerprints.values())) != 1:
-                self.seqr.fail(f"compile produced different executables across workers: {fingerprints}")
-                raise ProxyError(grpc.StatusCode.ABORTED, "executable fingerprint mismatch across workers")
-            meta = results[min(results)]
-            self.executables[handle] = Executable(devices, meta)
-            self.seqr.append("exe_meta", (self.key(handle), meta["out_specs"]))
+            await compiled
+            self.executables[handle] = exe
+            meta = exe.meta
             return ipb.CompileResponse(
                 loaded_executable_handle=handle, name=meta["name"], num_devices=len(devices),
                 device_ids=devices, addressable_device_ids=devices, fingerprint_value=meta["fingerprint"],
@@ -507,9 +532,34 @@ def error_response(op_id, e: Exception) -> ipb.IfrtResponse:
 
 
 class Service(gsvc.GrpcIfrtServiceServicer):
-    def __init__(self, ready: asyncio.Future):
-        self.ready = ready
+    def __init__(self, args):
+        self.args = args
+        self.current: asyncio.Future = asyncio.get_running_loop().create_future()
         self.sessions: dict[int, Session] = {}
+        self.session_ids = itertools.count(1)
+
+    async def run(self):
+        """Run worker generations forever: when one fails, wait for a fresh set of workers (the launcher restarts
+        them), recompile every live executable on it, and resume. Arrays of the failed generation are lost."""
+        for generation in itertools.count():
+            workers, device_info = await accept_workers(self.args.worker_port, self.args.num_workers)
+            seqr = Sequencer(generation, workers, device_info, self.args.watchdog_timeout)
+            print(f"[sequencer] generation {generation}: {len(workers)} workers, {len(device_info)} devices",
+                  file=sys.stderr, flush=True)
+            tasks = [asyncio.create_task(seqr.read_worker(w)) for w in workers]
+            tasks.append(asyncio.create_task(seqr.watchdog()))
+            try:
+                await asyncio.gather(*(seqr.compile(exe) for session in self.sessions.values()
+                                       for exe in session.executables.values()))
+                self.current.set_result(seqr)
+            except ProxyError:
+                pass
+            await seqr.lost.wait()
+            self.current = asyncio.get_running_loop().create_future()
+            for t in tasks:
+                t.cancel()
+            for w in workers:
+                w.writer.close()
 
     async def GetVersion(self, request, context):
         lo = max(PROTOCOL_MIN, request.min_version.protocol_version)
@@ -523,8 +573,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
     async def IfrtSession(self, request_iterator, context):
         md = dict(context.invocation_metadata())
         meta = gpb.GrpcIfrtSessionMetadata.FromString(md["ifrt-proxy-grpc-ifrt-session-metadata-bin"])
-        seqr = await self.ready
-        session = Session(seqr, next(seqr.sessions), meta.version)
+        session = Session(next(self.session_ids), meta.version)
         self.sessions[session.id] = session
         responses: asyncio.Queue = asyncio.Queue()
         seq_num = itertools.count()
@@ -550,6 +599,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
         try:
             async for request in request_iterator:
                 op_id = request.request_metadata.op_id
+                session.seqr = await self.current
                 try:
                     field, result = session.handle(request)
                 except Exception as e:  # noqa: BLE001
@@ -566,7 +616,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
                     resp.response_metadata.op_id = op_id
                     getattr(resp, field).CopyFrom(result)
                     responses.put_nowait(resp)
-                await seqr.drain()
+                await session.seqr.drain()
             await asyncio.gather(*pending)
             while not responses.empty():
                 await asyncio.sleep(0)
@@ -617,22 +667,15 @@ async def accept_workers(port: int, num_workers: int) -> tuple[list[Worker], lis
 
 
 async def serve(args):
-    # Serve the client right away; sessions wait until every worker has connected.
-    ready = asyncio.get_running_loop().create_future()
+    # Serve the client right away; requests wait until a generation of workers is ready.
+    service = Service(args)
     server = grpc.aio.server(options=[("grpc.max_send_message_length", -1),
                                       ("grpc.max_receive_message_length", -1)])
-    gsvc.add_GrpcIfrtServiceServicer_to_server(Service(ready), server)
+    gsvc.add_GrpcIfrtServiceServicer_to_server(service, server)
     server.add_insecure_port(f"0.0.0.0:{args.grpc_port}")
     await server.start()
     print(f"[sequencer] serving IFRT proxy on port {args.grpc_port}", file=sys.stderr, flush=True)
-    workers, device_info = await accept_workers(args.worker_port, args.num_workers)
-    seqr = Sequencer(workers, device_info, args.watchdog_timeout)
-    print(f"[sequencer] {len(workers)} workers, {len(device_info)} devices", file=sys.stderr, flush=True)
-    tasks = [asyncio.create_task(seqr.read_worker(w)) for w in workers] + [asyncio.create_task(seqr.watchdog())]
-    ready.set_result(seqr)
-    await server.wait_for_termination()
-    for t in tasks:
-        t.cancel()
+    await asyncio.gather(service.run(), server.wait_for_termination())
 
 
 def main():

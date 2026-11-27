@@ -53,3 +53,32 @@ if scenario == "reorder":
         report(rounds=int(sys.argv[3]), seconds=time.monotonic() - t0)
     except jax.errors.JaxRuntimeError as e:
         report(error=str(e)[:300], seconds=time.monotonic() - t0)
+
+if scenario == "recover":
+    # The same jitted function must keep working after the workers are replaced; only arrays are lost.
+    mesh = Mesh(np.array(devs), ("x",), axis_types=auto)
+    s = NamedSharding(mesh, P("x"))
+    f = jax.jit(lambda v: v * 2 + v.sum(), out_shardings=s)
+    x = np.arange(len(devs) * 4, dtype=np.float32)
+    want = x * 2 + x.sum()
+    v = jax.device_put(x, s)
+    assert np.array_equal(np.asarray(f(v)), want)
+    print("READY", flush=True)
+    while not os.path.exists(sys.argv[3]):
+        time.sleep(0.1)
+    t0 = time.monotonic()
+    error = None
+    while error is None:
+        try:
+            np.asarray(f(v))
+        except jax.errors.JaxRuntimeError as e:
+            error = str(e)[:200]
+    while True:
+        try:
+            got = np.asarray(f(jax.device_put(x, s)))
+            break
+        except jax.errors.JaxRuntimeError as e:
+            if time.monotonic() - t0 > 240:
+                report(error=error, recovered=False, last=str(e)[:200])
+            time.sleep(0.5)
+    report(error=error, recovered=bool(np.array_equal(got, want)), seconds=time.monotonic() - t0)
