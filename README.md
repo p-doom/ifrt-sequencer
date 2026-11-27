@@ -16,8 +16,8 @@ log in order.
 
 ```bash
 python -m ifrt_sequencer.build_protos    # once, generates ifrt_sequencer/_gen from protos/ (XLA 187a5eb5)
-# inside an sbatch allocation; one worker per GPU:
-IFRT_SEQUENCER_COMPILE_CACHE=/cache/dir scripts/slurm_run.sh python my_program.py
+# inside an sbatch allocation; 1 = one worker per host, or the GPU count per node = one worker per GPU:
+IFRT_SEQUENCER_COMPILE_CACHE=/cache/dir scripts/slurm_run.sh 1 python my_program.py
 ```
 
 `my_program.py` calls `ifrt_sequencer.client.connect(os.environ["IFRT_SEQUENCER_ADDRESS"])` before using JAX.
