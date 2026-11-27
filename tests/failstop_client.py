@@ -36,7 +36,14 @@ if scenario == "kill":
             if t0 is None and os.path.exists(sys.argv[3]):
                 t0 = time.monotonic()
     except jax.errors.JaxRuntimeError as e:
-        report(error=str(e)[:300], seconds_after_kill=time.monotonic() - t0 if t0 else None)
+        error, seconds_after_kill, t1 = str(e)[:300], time.monotonic() - t0 if t0 else None, time.monotonic()
+    try:  # no replacement workers come: a new request must fail, not wait forever
+        float(f(jax.device_put(np.ones((len(devs) * 4,), np.float32), NamedSharding(mesh, P("x"))))[0])
+        next_error = None
+    except jax.errors.JaxRuntimeError as e:
+        next_error = str(e)[:300]
+    report(error=error, seconds_after_kill=seconds_after_kill, next_error=next_error,
+           next_seconds=time.monotonic() - t1)
 
 if scenario == "reorder":
     # Independent programs on overlapping device sets; with a sequencer their order is identical everywhere.

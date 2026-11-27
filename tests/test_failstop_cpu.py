@@ -21,7 +21,7 @@ def run_client(scenario, address, *extra, timeout=180):
 
 
 def test_worker_killed():
-    cluster = CpuCluster(num_workers=2, devices_per_worker=2)
+    cluster = CpuCluster(num_workers=2, devices_per_worker=2, watchdog_timeout=10)
     try:
         marker = os.path.join(tempfile.mkdtemp(), "killed")
         proc = subprocess.Popen([sys.executable, os.path.join(HERE, "failstop_client.py"), "kill", cluster.address,
@@ -33,6 +33,8 @@ def test_worker_killed():
         result = json.loads([l for l in out.splitlines() if l.startswith("RESULT ")][-1][len("RESULT "):])
         assert "error" in result, result
         assert result["seconds_after_kill"] is None or result["seconds_after_kill"] < 30, result
+        assert "no workers connected" in (result["next_error"] or ""), result
+        assert result["next_seconds"] < 30, result
     finally:
         cluster.close()
 

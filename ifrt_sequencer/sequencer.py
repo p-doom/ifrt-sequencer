@@ -608,6 +608,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
     def __init__(self, args):
         self.args = args
         self.current: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.workers_lost_at = time.monotonic()
         self.sessions: dict[int, Session] = {}
         self.session_ids = itertools.count(1)
 
@@ -628,6 +629,7 @@ class Service(gsvc.GrpcIfrtServiceServicer):
             except ProxyError:
                 pass
             await seqr.lost.wait()
+            self.workers_lost_at = time.monotonic()
             self.current = asyncio.get_running_loop().create_future()
             for t in tasks:
                 t.cancel()
@@ -672,7 +674,14 @@ class Service(gsvc.GrpcIfrtServiceServicer):
         try:
             async for request in request_iterator:
                 op_id = request.request_metadata.op_id
-                session.seqr = await self.current
+                try:  # after a failure, wait for the launcher's replacement workers, but not forever
+                    session.seqr = await asyncio.wait_for(
+                        asyncio.shield(self.current),
+                        max(0.0, self.workers_lost_at + self.args.watchdog_timeout - time.monotonic()))
+                except TimeoutError:
+                    responses.put_nowait(error_response(op_id, ProxyError(
+                        grpc.StatusCode.UNAVAILABLE, f"no workers connected within {self.args.watchdog_timeout:.0f}s")))
+                    continue
                 if session.seqr.barrier is not None and not session.seqr.barrier.done():
                     await asyncio.wait([session.seqr.barrier])
                 try:
