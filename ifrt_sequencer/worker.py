@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -116,6 +117,11 @@ def device_table() -> list[dict]:
     return [dict(id=d.id, platform=d.client.platform, kind=d.device_kind, repr=repr(d), attributes=attributes,
                  memory_kinds=kinds, memory_ids=[d.id * len(kinds) + k for k in range(len(kinds))], runtime=runtime)
             for d in jax.devices()]
+
+
+def hello() -> tuple:
+    return ("hello", jax.process_index(), socket.gethostname(), [d.id for d in jax.local_devices()],
+            device_table() if jax.process_index() == 0 else None)
 
 
 class Worker:
@@ -505,8 +511,7 @@ def main():
         # passes and the CUDA paths they need (in a stock JAX process the kernel's own import does it).
         importlib.import_module("jax.experimental.mosaic.gpu")
     conn = wire.Conn(args.sequencer)
-    conn.send(("hello", jax.process_index(), [d.id for d in jax.local_devices()],
-               device_table() if jax.process_index() == 0 else None))
+    conn.send(hello())
     Worker(conn).run()
 
 

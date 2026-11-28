@@ -838,14 +838,22 @@ async def accept_workers(port: int, num_workers: int) -> tuple[list[Worker], lis
     server = await asyncio.start_server(on_connect, host="0.0.0.0", port=port)
     hellos = [await arrived.get() for _ in range(num_workers)]
     server.close()
-    workers, device_info = [], None
-    for reader, writer, (kind, index, devices, info) in sorted(hellos, key=lambda h: h[2][1]):
+    workers, device_info, host = [], None, {}
+    for reader, writer, (kind, index, hostname, devices, info) in sorted(hellos, key=lambda h: h[2][1]):
         assert kind == "hello", kind
         workers.append(Worker(index, reader, writer, devices))
+        host.update(dict.fromkeys(devices, hostname))
         if index == 0:
             device_info = info
     if [w.index for w in workers] != list(range(num_workers)):
         raise RuntimeError(f"worker indices {[w.index for w in workers]} are not 0..{num_workers - 1}")
+    # Programs take devices in jax.devices() order (meshes, devices()[:k]); interleaved hosts silently turn
+    # intra-node collectives into inter-node ones.
+    hosts = [host[d["id"]] for d in device_info]
+    runs = [h for prev, h in zip([None, *hosts], hosts) if h != prev]
+    if len(runs) != len(set(runs)):
+        raise RuntimeError(f"devices are not host-major: hosts in jax.devices() order run {runs}. Start the workers "
+                           "with srun --distribution=block; an enclosing srun step exports SLURM_DISTRIBUTION=cyclic.")
     return workers, device_info
 
 

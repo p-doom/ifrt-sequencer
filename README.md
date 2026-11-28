@@ -61,8 +61,9 @@ mesh = jax.make_mesh(...)                              # over jax.devices(): eve
   moves every byte through the controller (8B: 69 s).
 - To move weights between meshes, such as trainer FSDP to engine TP replicas, use `reshard(params, shardings)`.
 - Worker layout: with one worker per host, any program whose devices are spread unevenly over the nodes hangs
-  in XLA's NCCL clique setup. Meshes from `jax.make_mesh` over whole nodes are even. With one worker per GPU
-  (`slurm_run.sh 4`), cross-node RL currently runs about 2× slower; the cause is under investigation.
+  in XLA's NCCL clique setup. Meshes from `jax.make_mesh` over whole nodes are even. In either layout
+  `jax.devices()` lists each node's GPUs together, as in multi-controller JAX; the sequencer refuses to start
+  workers launched otherwise (srun inside an srun step defaults to `--distribution=cyclic`).
 
 ## Semantics
 

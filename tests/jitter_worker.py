@@ -20,8 +20,7 @@ if __name__ == "__main__":
     parser.add_argument("--sequencer", required=True)
     jax.distributed.initialize()
     conn = wire.Conn(parser.parse_args().sequencer)
-    conn.send(("hello", jax.process_index(), [d.id for d in jax.local_devices()],
-               w.device_table() if jax.process_index() == 0 else None))
+    conn.send(w.hello())
     worker = JitterWorker(conn)
     worker.rng = random.Random(jax.process_index())
     worker.run()

@@ -68,3 +68,22 @@ def test_bypass_control_deadlocks_and_watchdog_fires():
         assert time.monotonic() - t0 < 120
     finally:
         cluster.close()
+
+
+def test_interleaved_hosts_rejected():
+    logs = {}
+    for layout in ("block", "cyclic"):
+        cluster = CpuCluster(num_workers=4, devices_per_worker=1, worker_module="fake_host_worker",
+                             env={"HOST_LAYOUT": layout})
+        try:
+            log = os.path.join(cluster.log_dir, "sequencer.log")
+            deadline = time.monotonic() + 120
+            while "generation 0" not in open(log).read() and cluster.sequencer.poll() is None:
+                assert time.monotonic() < deadline, open(log).read()
+                time.sleep(0.5)
+            logs[layout] = (cluster.sequencer.wait(timeout=30) if layout == "cyclic" else cluster.sequencer.poll(),
+                            open(log).read())
+        finally:
+            cluster.close()
+    assert logs["block"][0] is None and "generation 0: 4 workers" in logs["block"][1], logs["block"]
+    assert logs["cyclic"][0] != 0 and "SLURM_DISTRIBUTION" in logs["cyclic"][1], logs["cyclic"]
