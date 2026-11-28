@@ -10,6 +10,7 @@ import hashlib
 import itertools
 import json
 import os
+import pickle
 import sys
 import time
 import traceback
@@ -128,7 +129,7 @@ class Sequencer:
     """Owns the global log. Every method that appends runs on the event loop without awaiting in between."""
 
     def __init__(self, generation: int, workers: list[Worker], device_info: list[dict], watchdog_timeout: float,
-                 compile_cache: str):
+                 compile_cache: str, callbacks: "Callbacks"):
         self.generation = generation
         self.compile_cache = compile_cache
         self.workers = workers
@@ -139,6 +140,7 @@ class Sequencer:
         self.waiting: dict[int, tuple[asyncio.Future, set[int], dict]] = {}
         self.failed: str | None = None
         self.lost = asyncio.Event()
+        self.callbacks = callbacks
 
     def owners(self, devices) -> set[int]:
         return {self.owner[d] for d in devices}
@@ -202,6 +204,8 @@ class Sequencer:
                     w.progress = (time.monotonic(), *msg[1:])
                 elif kind == "error":
                     self.fail(f"worker {w.index} failed at seq {msg[1]}: {msg[2]}")
+                elif kind == "callback":
+                    self.callbacks.call(w, *msg[1:])
                 else:
                     raise RuntimeError(f"unknown worker message {kind}")
         except (asyncio.IncompleteReadError, ConnectionError) as e:
@@ -272,6 +276,41 @@ class Sequencer:
         return "progress(worker: applied/applying/completed)=" + ", ".join(
             f"{w.index}:{w.progress[1]}/{w.progress[2]}/{w.progress[4]}" if w.progress else f"{w.index}:?"
             for w in self.workers)
+
+
+class Callbacks:
+    """Host callbacks run in the controller: workers forward each call here, and the controller's callback stream
+    (client.py) runs it and sends the results back."""
+
+    def __init__(self):
+        self.owner: dict[int, asyncio.Queue] = {}  # callback set id -> its controller's stream
+        self.calls: dict[tuple[int, int], Worker] = {}
+
+    def call(self, worker: Worker, call_id: int, cid: int, index: int, operands):
+        if cid not in self.owner:
+            worker.writer.write(wire.encode(("callback_result", call_id, None, f"no controller for callbacks {cid}")))
+            return
+        self.calls[(worker.index, call_id)] = worker
+        self.owner[cid].put_nowait(((worker.index, call_id), cid, index, operands))
+
+    async def serve(self, request_iterator, context):
+        outbox: asyncio.Queue = asyncio.Queue()
+
+        async def read():
+            async for msg in request_iterator:
+                if msg[0] == "register":
+                    self.owner[msg[1]] = outbox
+                else:
+                    _, (index, call_id), results, error = msg
+                    self.calls.pop((index, call_id)).writer.write(
+                        wire.encode(("callback_result", call_id, results, error)))
+
+        reader = asyncio.create_task(read())
+        try:
+            while True:
+                yield await outbox.get()
+        finally:
+            reader.cancel()
 
 
 class Session:
@@ -608,17 +647,20 @@ class Session:
         exe = self.executable(req.loaded_executable_handle)
         if req.device_ids and tuple(req.device_ids) != exe.devices:
             raise unimplemented("execute on a device subset")
-        if req.execute_options.fill_status and exe.plugin is None:
-            raise unimplemented("execute fill_status")
         metas = [self.array(h) for h in req.args_handles]
         for i in exe.donated:
             metas[i].deleted = True
         handles = list(req.result_array_handle) or [self.mint() for _ in exe.out_shardings]
         for h, sharding in zip(handles, exe.out_shardings):
             self.put_array(h, sharding)
-        if exe.plugin is None:
-            self.seqr.append("exec", (self.key(req.loaded_executable_handle),
-                                      [self.key(h) for h in req.args_handles], [self.key(h) for h in handles]))
+        if exe.plugin is None:  # with fill_status (programs with side effects) the participants report completion
+            fill_status = req.execute_options.fill_status
+            done = self.seqr.append(
+                "exec", (self.key(req.loaded_executable_handle), [self.key(h) for h in req.args_handles],
+                         [self.key(h) for h in handles], fill_status),
+                reply_from=self.seqr.owners(exe.devices) if fill_status else None)
+            if fill_status:
+                self.futures[req.result_status_handle] = done
         else:  # every worker takes part (orbax synchronizes all processes); the status future completes after all
             self.futures[req.result_status_handle] = self.seqr.append(
                 "plugin", (exe.plugin, [self.key(h) for h in req.args_handles], [self.key(h) for h in handles],
@@ -668,13 +710,15 @@ class Service(gsvc.GrpcIfrtServiceServicer):
         self.workers_lost_at = time.monotonic()
         self.sessions: dict[int, Session] = {}
         self.session_ids = itertools.count(1)
+        self.callbacks = Callbacks()
 
     async def run(self):
         """Run worker generations forever: when one fails, wait for a fresh set of workers (the launcher restarts
         them), recompile every live executable on it, and resume. Arrays of the failed generation are lost."""
         for generation in itertools.count():
             workers, device_info = await accept_workers(self.args.worker_port, self.args.num_workers)
-            seqr = Sequencer(generation, workers, device_info, self.args.watchdog_timeout, self.args.compile_cache)
+            seqr = Sequencer(generation, workers, device_info, self.args.watchdog_timeout, self.args.compile_cache,
+                             self.callbacks)
             print(f"[sequencer] generation {generation}: {len(workers)} workers, {len(device_info)} devices",
                   file=sys.stderr, flush=True)
             tasks = [asyncio.create_task(seqr.read_worker(w)) for w in workers]
@@ -811,6 +855,9 @@ async def serve(args):
     server = grpc.aio.server(options=[("grpc.max_send_message_length", -1),
                                       ("grpc.max_receive_message_length", -1)])
     gsvc.add_GrpcIfrtServiceServicer_to_server(service, server)
+    server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("ifrt_sequencer.Callbacks", {
+        "Serve": grpc.stream_stream_rpc_method_handler(service.callbacks.serve, request_deserializer=pickle.loads,
+                                                       response_serializer=pickle.dumps)}),))
     server.add_insecure_port(f"0.0.0.0:{args.grpc_port}")
     await server.start()
     print(f"[sequencer] serving IFRT proxy on port {args.grpc_port}", file=sys.stderr, flush=True)

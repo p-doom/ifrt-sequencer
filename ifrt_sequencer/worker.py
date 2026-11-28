@@ -4,11 +4,13 @@ Usage (one process per host or per GPU, inside a Slurm step): python -m ifrt_seq
 """
 import argparse
 import collections
+import itertools
 import faulthandler
 import importlib
 import json
 import os
 import queue
+import re
 import signal
 import sys
 import threading
@@ -53,6 +55,8 @@ COPY_SEMANTICS = {1: xla_client.ArrayCopySemantics.ALWAYS_COPY, 2: xla_client.Ar
                   3: xla_client.ArrayCopySemantics.DONATE_INPUT}
 DEVICE_ATTRIBUTES = ("compute_capability", "core_count", "device_vendor", "slice_index")
 HEARTBEAT_SECONDS = 1.0
+# The controller (client.py) tags each callback's index with its callback set: (set id << 20) | index.
+CALLBACK_INDEX = re.compile(r"(@xla_ffi(?:_partitioned)?_python_(?:cpu|gpu)_callback\b.*?index = )(\d+)( : ui64)")
 
 
 def host_view(data: bytes, dt: np.dtype, shape, strides) -> np.ndarray:
@@ -135,6 +139,8 @@ class Worker:
         self.transfers: list = []
         self.landed: dict[int, threading.Event] = collections.defaultdict(threading.Event)
         self.landed_lock = threading.Lock()
+        self.callback_ids = itertools.count()
+        self.callback_results: dict[int, list] = {}
 
     def fatal(self, seq, msg):
         try:
@@ -153,6 +159,12 @@ class Worker:
                 if msg[0] == "landed":
                     with self.landed_lock:
                         self.landed[msg[1]].set()
+                    continue
+                if msg[0] == "callback_result":
+                    _, call_id, results, error = msg
+                    waiter = self.callback_results[call_id]
+                    waiter[1:] = [results, error]
+                    waiter[0].set()
                     continue
                 self.inbox.put(msg)
         except Exception as e:  # noqa: BLE001
@@ -359,13 +371,34 @@ class Worker:
         (serialized,) = layout.__getstate__()
         self.reply(seq, serialized)
 
+    def host_callbacks(self, mlir_text: str) -> tuple[str, list]:
+        """Renumber tagged callback indices 0.. and return a forwarder to the controller for each."""
+        tagged = sorted({int(m.group(2)) for m in CALLBACK_INDEX.finditer(mlir_text)})
+        local = {t: i for i, t in enumerate(tagged)}
+        mlir_text = CALLBACK_INDEX.sub(lambda m: f"{m.group(1)}{local[int(m.group(2))]}{m.group(3)}", mlir_text)
+        return mlir_text, [self.forwarder(t >> 20, t & 0xFFFFF) for t in tagged]
+
+    def forwarder(self, cid: int, index: int):
+        def call(*operands):
+            call_id = next(self.callback_ids)
+            waiter = self.callback_results[call_id] = [threading.Event(), None, None]
+            self.conn.send(("callback", call_id, cid, index, [np.asarray(x) for x in operands]))
+            waiter[0].wait()
+            del self.callback_results[call_id]
+            if waiter[2] is not None:
+                raise RuntimeError(f"host callback failed in the controller: {waiter[2]}")
+            return waiter[1]
+        return call
+
     def op_compile(self, seq, payload, device_ids):
         if payload is None:
             return
         program, options = payload
-        exe = self.client.compile_and_load(xla_client._xla.mlir.deserialize_portable_artifact(program),
-                                           _jax.DeviceList(tuple(self.devices[i] for i in device_ids)),
-                                           compile_options(options))
+        mlir_text, callbacks = self.host_callbacks(xla_client._xla.mlir.deserialize_portable_artifact(program))
+        with jmlir.make_ir_context():  # only the ir.Module overload takes host callbacks
+            exe = self.client.compile_and_load(ir.Module.parse(mlir_text),
+                                               _jax.DeviceList(tuple(self.devices[i] for i in device_ids)),
+                                               compile_options(options), host_callbacks=callbacks)
         self.reply(seq, self.client.serialize_executable(exe))
 
     def op_load(self, seq, payload, key, options, device_ids):
@@ -373,8 +406,9 @@ class Worker:
             return
         program, binary = payload
         devices = tuple(self.devices[i] for i in device_ids)
-        mlir_text = xla_client._xla.mlir.deserialize_portable_artifact(program)
-        exe = self.client.deserialize_executable(binary, _jax.DeviceList(devices), compile_options(options))
+        mlir_text, callbacks = self.host_callbacks(xla_client._xla.mlir.deserialize_portable_artifact(program))
+        exe = self.client.deserialize_executable(binary, _jax.DeviceList(devices), compile_options(options),
+                                                 host_callbacks=callbacks)
         self.exes[key] = exe
         result_types = main_result_types(mlir_text)
         op_shardings = exe.get_output_shardings()
@@ -416,7 +450,7 @@ class Worker:
         self.exe_out[key] = [(core.ShapedArray(shape, KIND_TO_NP[kind]), self.sharding(sp))
                              for kind, shape, sp in out_specs]
 
-    def op_exec(self, seq, payload, key, arg_keys, out_keys):
+    def op_exec(self, seq, payload, key, arg_keys, out_keys, report):
         outs = self.exe_out[key]
         exe = self.exes.get(key)
         if exe is None:
@@ -432,6 +466,8 @@ class Worker:
         with self.pending_cv:
             self.pending.append((seq, token, time.monotonic()))
             self.pending_cv.notify()
+        if report:
+            self.reply_async(seq, token.block_until_ready)
 
     def op_plugin(self, seq, payload, request, arg_keys, out_keys, out_shardings):
         request = json.loads(request)

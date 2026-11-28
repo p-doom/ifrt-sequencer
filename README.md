@@ -72,8 +72,10 @@ mesh = jax.make_mesh(...)                              # over jax.devices(): eve
   before the failure are lost and must be restored.
 - **Compilation.** One participating worker compiles each program. The sequencer keeps the binary in
   `--compile-cache`, and every participant loads that same binary, so all of them run identical code.
-- **Not supported.** Host callbacks (`jax.debug.print`, `io_callback`), colocated Python, string arrays,
-  `ReshardArrays` (use `reshard`) and
+- **Host callbacks.** `jax.debug.print`, `io_callback` and `pure_callback` run in the controller process. The
+  worker executing the program forwards each call through the sequencer and blocks that device until the result
+  comes back.
+- **Not supported.** Colocated Python, string arrays, `ReshardArrays` (use `reshard`) and
   `RemapArrays` other than relisting one array's shards in another device order fail with `UNIMPLEMENTED`.
 
 ## Test
