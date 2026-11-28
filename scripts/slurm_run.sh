@@ -49,8 +49,10 @@ run_workers() {
   local quick=0
   while [ $quick -lt 3 ]; do
     local started=$SECONDS
-    srun --overlap --propagate=NONE --ntasks="$num_workers" --ntasks-per-node="$wpn" --kill-on-bad-exit=1 \
-      --cpus-per-task=$((cpus_per_node / wpn)) \
+    # Host-major process order, so jax.devices() lists a node's GPUs together as in multi-controller JAX; an
+    # enclosing srun step exports SLURM_DISTRIBUTION=cyclic, which would put consecutive devices on different nodes.
+    srun --overlap --propagate=NONE --ntasks="$num_workers" --ntasks-per-node="$wpn" --distribution=block \
+      --kill-on-bad-exit=1 --cpus-per-task=$((cpus_per_node / wpn)) \
       bash -c "ulimit -l unlimited; ${local_ids:+export JAX_LOCAL_DEVICE_IDS=$local_ids;} \
                exec python -m ifrt_sequencer.worker --sequencer $head:$worker_port" || true
     if [ $((SECONDS - started)) -lt 60 ]; then quick=$((quick + 1)); else quick=0; fi
