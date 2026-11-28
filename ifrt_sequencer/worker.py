@@ -387,7 +387,7 @@ class Worker:
             del self.callback_results[call_id]
             if waiter[2] is not None:
                 raise RuntimeError(f"host callback failed in the controller: {waiter[2]}")
-            return waiter[1]
+            return tuple(waiter[1])  # XLA's callback handler takes a tuple, not a list
         return call
 
     def op_compile(self, seq, payload, device_ids):
