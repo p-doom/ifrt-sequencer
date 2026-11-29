@@ -44,7 +44,7 @@ exits if the sequencer dies. Inside `train.py`:
 
 ```python
 import os
-from ifrt_sequencer import checkpoint, client
+from ifrt_sequencer import client
 from ifrt_sequencer.reshard import reshard
 
 client.connect(os.environ["IFRT_SEQUENCER_ADDRESS"])   # before any other use of JAX
@@ -55,10 +55,11 @@ mesh = jax.make_mesh(...)                              # over jax.devices(): eve
 - Do not call `jax.distributed.initialize()`. `jax.process_count()` is 1 and every device is addressable, so
   per-process data loading loads the whole global batch on the controller. Batches go to the workers through the
   proxy's host buffers (about 0.4 GB/s), which suits token batches but not bulk data.
-- Checkpoints: `checkpoint.save(dir, tree)` and `checkpoint.restore(dir, abstract_tree)` read and write orbax's
-  PyTree format on the workers (8B fp32: 5.8 s restore, same as multi-controller orbax). That is the format of
-  the `train_state` item of an omegalax checkpoint step. omegalax's own `CheckpointManager` still works, but it
-  moves every byte through the controller (8B: 69 s).
+- Checkpoints: register `checkpoint.PyTreeCheckpointHandler` in place of orbax's `PyTreeCheckpointHandler`
+  (omegalax does this itself under the proxy). The workers write and read the arrays in orbax's PyTree format,
+  readable by stock orbax and vice versa; orbax on the controller keeps the directory bookkeeping (8B fp32: 5.8 s
+  restore, same as multi-controller orbax). Stock orbax handlers would move every byte through the controller
+  (8B: 69 s).
 - To move weights between meshes, such as trainer FSDP to engine TP replicas, use `reshard(params, shardings)`.
 - Worker layout: with one worker per host, any program whose devices are spread unevenly over the nodes hangs
   in XLA's NCCL clique setup. Meshes from `jax.make_mesh` over whole nodes are even. In either layout

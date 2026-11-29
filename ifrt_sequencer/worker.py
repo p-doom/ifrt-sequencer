@@ -23,6 +23,7 @@ import jax
 import ml_dtypes
 import numpy as np
 import orbax.checkpoint as ocp
+from etils import epath
 from jax._src import array as jax_array
 from jax._src import core
 from jax._src import sharding_impls
@@ -476,24 +477,45 @@ class Worker:
             self.reply_async(seq, token.block_until_ready)
 
     def op_plugin(self, seq, payload, request, arg_keys, out_keys, out_shardings):
+        # orbax's handler without its Checkpointer: the controller's orbax made the directory and finalizes it.
         request = json.loads(request)
         paths = [tuple(p) for p in request["paths"]]
+        handler = ocp.PyTreeCheckpointHandler()
         if request["op"] == "save":
             self.await_transfers()
-            ocp.PyTreeCheckpointer().save(request["path"], args=ocp.args.PyTreeSave(
-                nest(paths, [self.arrays[k] for k in arg_keys])))
+            leaves = [self.named(self.arrays[k], mesh) for k, mesh in zip(arg_keys, request["meshes"], strict=True)]
+            leaves = [x if impl is None else jax.random.wrap_key_data(x, impl=impl)
+                      for x, impl in zip(leaves, request["key_impls"], strict=True)]
+            handler.save(epath.Path(request["path"]), args=ocp.args.PyTreeSave(nest(paths, leaves)))
         else:
             target = nest(paths, [jax.ShapeDtypeStruct(tuple(o["shape"]), KIND_TO_NP[o["kind"]],
                                                        sharding=self.sharding(s))
                                   for o, s in zip(request["outputs"], out_shardings, strict=True)])
-            restored = ocp.PyTreeCheckpointer().restore(request["path"], args=ocp.args.PyTreeRestore(
+            restored = handler.restore(epath.Path(request["path"]), args=ocp.args.PyTreeRestore(
                 target, restore_args=ocp.checkpoint_utils.construct_restore_args(target)))
             for k, path in zip(out_keys, paths, strict=True):
                 leaf = restored
                 for key in path:
                     leaf = leaf[key]
-                self.arrays[k] = leaf
+                # orbax wraps key data saved from a PRNG key array; the controller holds the key data.
+                is_key = jax.dtypes.issubdtype(leaf.dtype, jax.dtypes.prng_key)
+                self.arrays[k] = jax.random.key_data(leaf) if is_key else leaf
+        handler.close()
         self.reply(seq, None)
+
+    def named(self, arr, mesh):
+        """`arr` under the controller's NamedSharding (same layout, no copy)."""
+        if mesh is None:
+            return arr
+        sharding = jax.sharding.NamedSharding(
+            jax.sharding.Mesh(np.vectorize(self.devices.get, otypes=[object])(np.array(mesh["device_ids"])),
+                              tuple(mesh["axis_names"])),
+            jax.sharding.PartitionSpec(*(tuple(a) if isinstance(a, list) else a for a in mesh["spec"])),
+            memory_kind=arr.sharding.memory_kind)
+        assert sharding.is_equivalent_to(arr.sharding, arr.ndim), (sharding, arr.sharding)
+        shards = {s.device: s.data for s in arr.addressable_shards}
+        return jax_array.ArrayImpl(arr.aval, sharding, [shards[d] for d in sharding._addressable_device_assignment],
+                                   committed=True)
 
     def op_exe_destruct(self, seq, payload, key):
         self.exes.pop(key, None)
